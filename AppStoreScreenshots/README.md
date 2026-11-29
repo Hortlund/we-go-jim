@@ -1,6 +1,6 @@
 # App Store assets
 
-The iPhone and iPad sets were captured on 9 October 2026. The iPhone Duo sets were captured on 29 November 2026 from WGJ 1.6.0 (build 1). Workout data is fictional. The showcase profile uses hortlund's chosen name, supplied avatar, and Leg Day Survivor badge. All screenshots show the running app without device frames or promotional overlays.
+The iPhone and iPad sets were captured on 9 October 2026. The iPhone Duo set was captured on 29 November 2026 from WGJ 1.6.0 (build 1). Workout data is fictional. The showcase profile uses hortlund's chosen name, supplied avatar, and Leg Day Survivor badge. All screenshots show the running app without device frames or promotional overlays.
 
 ## Upload files
 
@@ -10,10 +10,9 @@ Product page header and search-result artwork are in [AppStoreCreative](../AppSt
 | --- | --- | --- |
 | iPhone 6.1 / 6.3 inch | [10 portrait PNGs](iPhone), 1206 × 2622 | [3 MP4s](../AppStorePreviews/iPhone), 886 × 1920 |
 | iPad 12.9 / 13 inch | [10 portrait PNGs](iPad), 2064 × 2752 | [3 MP4s](../AppStorePreviews/iPad), 1200 × 1600 |
-| iPhone Duo outer display, folded | [10 portrait PNGs](iPhoneDuo-Outer), 1398 × 2034 | — |
-| iPhone Duo inner display, unfolded | [10 landscape PNGs](iPhoneDuo-Inner), 2853 × 2007 | — |
+| iPhone Duo | [10 PNGs total](iPhoneDuo), 5 inner landscape at 2853 × 2007 and 5 outer portrait at 1398 × 2034 | — |
 
-Review the sets on the [iPhone](iPhone-overview.jpg), [iPad](iPad-overview.jpg), [Duo outer](iPhoneDuo-Outer-overview.jpg), and [Duo inner](iPhoneDuo-Inner-overview.jpg) contact sheets. Upload the individual PNGs from the device folders. Preview the Duo product page in App Store Connect to check the selected assets and their order. [Apple's App Store asset best practices](https://developer.apple.com/app-store/asset-best-practices/)
+Review the sets on the [iPhone](iPhone-overview.jpg), [iPad](iPad-overview.jpg), and [iPhone Duo](iPhoneDuo-overview.jpg) contact sheets. Upload the individual PNGs from the device folders. Use all ten files in the `iPhoneDuo` folder for the single Duo slot, then verify their numbered order in the App Store Connect preview. [Apple's App Store asset best practices](https://developer.apple.com/app-store/asset-best-practices/)
 
 An **app preview** is a short video demonstrating the app in use. Apple allows up to three per device size and language; three is a maximum, not a requirement. These previews use actual simulator recordings, cut between actions at their original speed, with a silent stereo AAC track. They demonstrate set logging, the training Journey, and exercise progress.
 
@@ -29,9 +28,9 @@ Apple references: [screenshot specifications](https://developer.apple.com/help/a
 
 ## Screenshot content
 
-All four sets contain Start Workout, a template preview, completed set logging with a rest timer, profile highlights, weekly goals and muscle coverage, workout history, the training Journey, the exercise library, and an exercise progress chart. The remaining view is the year recap in the iPhone and Duo sets and the September workout breakdown in the iPad set. The Duo sets use the same filenames and scenes as the regular iPhone set.
+All three sets contain Start Workout, a template preview, completed set logging with a rest timer, profile highlights, weekly goals and muscle coverage, workout history, the training Journey, the exercise library, and an exercise progress chart. The remaining view is the year recap in the iPhone and Duo sets and the September workout breakdown in the iPad set. The Duo set covers the same ten scenes as the regular iPhone set, with one display selected for each scene.
 
-For a marketing-first order, lead with **05-muscle-heatmap**, **03-log-workout**, and **02-template-preview**, followed by Journey and progress. The repository README uses those three feature views.
+Lead with the muscle heatmap, set logging, and template preview. The Duo filenames put those three features first. The repository README uses those feature views from the regular iPhone set.
 
 ## Recreate the capture data
 
