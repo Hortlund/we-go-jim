@@ -262,7 +262,7 @@ final class WorkoutCaloriePresentationTests: XCTestCase {
             selectedDayFilter: nil,
             pageSize: 40
         )
-        return try XCTUnwrap(loaded.snapshot.sections.first?.cards.first)
+        return try XCTUnwrap(loaded.page.sections.first?.cards.first)
     }
 
     private func historyCardData(

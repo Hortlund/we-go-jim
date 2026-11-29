@@ -1936,8 +1936,7 @@ struct WorkoutSessionExerciseGridEditor: View {
     }
 
     private func handlePreviousPerformanceResolutionChange() {
-        guard isExpanded else { return }
-        refreshDisplayRows()
+        scheduleDisplayRefresh()
     }
 
     private static func makeProjection(

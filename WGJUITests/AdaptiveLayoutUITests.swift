@@ -1323,6 +1323,73 @@ final class AdaptiveLayoutUITests: XCTestCase {
     }
 
     @MainActor
+    func testTemplateWorkoutCanLogWhilePreviousSetsLoad() {
+        let app = launchLocalApp(
+            additionalArguments: ["UITEST_SEED_TEMPLATE_REVIEW", "UITEST_SEED_TEMPLATE_PREVIOUS"],
+            environment: ["UITEST_ACTIVE_WORKOUT_PREVIOUS_PERFORMANCE_DELAY_MS": "12000"]
+        )
+        openPreviousTemplateFixture(in: app)
+
+        let fill = app.buttons["workout-set-0-use-last-button"]
+        let weight = app.textFields["workout-set-0-weight-field"]
+        let reps = app.textFields["workout-set-0-reps-field"]
+        XCTAssertTrue(weight.exists)
+        XCTAssertFalse(fill.exists)
+        tapDropsetElement(weight, in: app)
+        weight.typeText("67")
+        XCTAssertFalse(fill.exists)
+
+        XCTAssertTrue(fill.waitForExistence(timeout: 18))
+        XCTAssertTrue((weight.value as? String)?.hasPrefix("67") == true)
+        tapDropsetElement(fill, in: app)
+        XCTAssertEqual(weight.value as? String, "67 kilograms")
+        XCTAssertEqual(reps.value as? String, "8 reps")
+    }
+
+    @MainActor
+    func testAddingSetKeepsPreviousPerformanceLoadRunning() {
+        let app = launchLocalApp(
+            additionalArguments: ["UITEST_SEED_TEMPLATE_REVIEW", "UITEST_SEED_TEMPLATE_PREVIOUS"],
+            environment: ["UITEST_ACTIVE_WORKOUT_PREVIOUS_PERFORMANCE_DELAY_MS": "20000"]
+        )
+        openPreviousTemplateFixture(in: app)
+
+        let fill = app.buttons["workout-set-0-use-last-button"]
+        XCTAssertFalse(fill.waitForExistence(timeout: 6))
+        let actions = app.buttons["workout-set-actions-button-0"].firstMatch
+        tapDropsetElement(actions, in: app)
+        app.buttons["Insert below"].firstMatch.tap()
+        XCTAssertTrue(app.textFields["workout-set-1-weight-field"].waitForExistence(timeout: 4))
+        XCTAssertFalse(fill.exists)
+
+        // A fresh 20-second request would still be waiting at this deadline.
+        XCTAssertTrue(fill.waitForExistence(timeout: 14))
+    }
+
+    @MainActor
+    func testExerciseRotationIsAvailableWhilePreviousSetsLoad() {
+        let app = launchLocalApp(
+            additionalArguments: ["UITEST_SEED_TEMPLATE_REVIEW", "UITEST_SEED_TEMPLATE_PREVIOUS",
+                                  "UITEST_TEMPLATE_PREVIOUS_ALTERNATE_ONLY", "UITEST_TEMPLATE_ROTATION"],
+            environment: ["UITEST_ACTIVE_WORKOUT_PREVIOUS_PERFORMANCE_DELAY_MS": "20000"]
+        )
+        openPreviousTemplateFixture(in: app)
+
+        let nextExercise = app.descendants(matching: .any)
+            .matching(identifier: "active-workout-exercise-ui-test-bench-component-summary-next").firstMatch
+        let preview = app.buttons["preview-other-workout"]
+        XCTAssertTrue(nextExercise.waitForExistence(timeout: 5))
+        XCTAssertFalse(preview.exists)
+
+        let actions = app.buttons["active-workout-exercise-ui-test-bench-actions-button"]
+        tapDropsetElement(actions, in: app)
+        app.buttons["workout-exercise-choose-component-button"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["active-workout-component-option-ui-test-incline"].waitForExistence(timeout: 5))
+        app.buttons["active-workout-component-picker-close-button"].tap()
+        XCTAssertTrue(preview.waitForExistence(timeout: 24))
+    }
+
+    @MainActor
     func testTemplateLastSkipsEmptyWorkoutAndOtherTemplate() {
         let app = launchLocalApp(additionalArguments: ["UITEST_SEED_TEMPLATE_REVIEW", "UITEST_SEED_TEMPLATE_PREVIOUS"])
         openPreviousTemplateFixture(in: app)
@@ -2205,6 +2272,35 @@ final class AdaptiveLayoutUITests: XCTestCase {
         XCTAssertTrue(
             app.buttons["history-detail-save-changes-button"].waitForExistence(timeout: 4)
         )
+    }
+
+    @MainActor
+    func testHistoryCalendarLoadsAnotherMonthAndFiltersToOneLoggedWorkout() {
+        let app = launchLocalApp(additionalArguments: ["MARKETING_SHOWCASE"])
+        app.buttons["History"].firstMatch.tap()
+
+        let calendar = app.buttons["history-calendar-button"]
+        XCTAssertTrue(calendar.waitForExistence(timeout: 8))
+        calendar.tap()
+
+        let previousMonth = app.buttons["Previous month"]
+        XCTAssertTrue(previousMonth.waitForExistence(timeout: 4))
+        previousMonth.tap()
+        previousMonth.tap()
+        app.buttons["Next month"].tap()
+
+        let loggedDay = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "1 workout logged")).firstMatch
+        XCTAssertTrue(loggedDay.waitForExistence(timeout: 6))
+        loggedDay.tap()
+        app.buttons["Done"].tap()
+
+        XCTAssertTrue(app.staticTexts["1 logged workout"].waitForExistence(timeout: 6))
+        let cards = app.buttons.matching(identifier: "history-session-card")
+        XCTAssertTrue(cards.firstMatch.waitForExistence(timeout: 6))
+        XCTAssertTrue(cards.element(boundBy: 1).waitForNonExistence(timeout: 6))
+        XCTAssertEqual(cards.count, 1)
+        app.buttons["Show All"].tap()
+        XCTAssertTrue(cards.element(boundBy: 1).waitForExistence(timeout: 6))
     }
 
     @MainActor

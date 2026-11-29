@@ -1107,13 +1107,6 @@ final class ActiveWorkoutPresentationState {
         isActiveWorkoutStripCollapsed = false
     }
 
-    func stagePreparedPreviousPerformanceResolution(
-        _ resolutionByExerciseID: [UUID: WorkoutPreviousPerformanceResolution],
-        for sessionID: UUID
-    ) {
-        preparedPreviousPerformanceResolutionBySessionID[sessionID] = resolutionByExerciseID
-    }
-
     func stagePreparedFirstRenderSnapshot(
         _ snapshot: ActiveWorkoutPreparedFirstRenderSnapshot,
         for sessionID: UUID

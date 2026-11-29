@@ -811,10 +811,8 @@ struct StartWorkoutHomeView: View {
 
         if let importedLegacy {
             return ActiveWorkoutStartPreparation(
-                sessionID: importedLegacy.id,
                 isExistingConflict: true,
                 runtimeSession: importedLegacy,
-                previousPerformanceResolutionByExerciseID: [:],
                 firstRenderSnapshot: nil
             )
         }
@@ -825,10 +823,8 @@ struct StartWorkoutHomeView: View {
         }
 
         return ActiveWorkoutStartPreparation(
-            sessionID: runtimePreparation.session.id,
             isExistingConflict: false,
             runtimeSession: runtimePreparation.session,
-            previousPerformanceResolutionByExerciseID: [:],
             firstRenderSnapshot: runtimePreparation.firstRenderSnapshot
         )
     }
@@ -864,19 +860,14 @@ struct StartWorkoutHomeView: View {
     }
 
     private func handlePreparedActiveWorkoutStart(_ preparation: ActiveWorkoutStartPreparation) {
-        if let runtimeSession = preparation.runtimeSession {
-            _ = activeWorkoutCoordinator.send(.start(runtimeSession, isNew: !preparation.isExistingConflict))
-        }
+        let runtimeSession = preparation.runtimeSession
+        _ = activeWorkoutCoordinator.send(.start(runtimeSession, isNew: !preparation.isExistingConflict))
         if preparation.isExistingConflict {
-            presentActiveWorkoutConflict(for: preparation.sessionID)
+            presentActiveWorkoutConflict(for: runtimeSession.id)
             return
         }
 
-        if let runtimeSession = preparation.runtimeSession,
-           let firstRenderSnapshot = preparation.firstRenderSnapshot {
-            _ = activeWorkoutCoordinator.send(.cachePreviousPerformance(
-                firstRenderSnapshot.previousResolutionByExerciseID.mapValues(\.previousBySetIndex)
-            ))
+        if let firstRenderSnapshot = preparation.firstRenderSnapshot {
             _ = activeWorkoutCoordinator.send(.updatePresentation(
                 mode: .presented,
                 scrollTarget: nil,
@@ -886,13 +877,8 @@ struct StartWorkoutHomeView: View {
                 firstRenderSnapshot,
                 for: runtimeSession.id
             )
-        } else {
-            activeWorkoutPresentationState.stagePreparedPreviousPerformanceResolution(
-                preparation.previousPerformanceResolutionByExerciseID,
-                for: preparation.sessionID
-            )
         }
-        presentActiveWorkout(sessionID: preparation.sessionID)
+        presentActiveWorkout(sessionID: runtimeSession.id)
     }
 
     @MainActor
@@ -902,7 +888,7 @@ struct StartWorkoutHomeView: View {
         cardioSelection: ExerciseCatalogSelection? = nil
     ) {
         if cardioSelection != nil, !preparation.isExistingConflict,
-           let activity = preparation.runtimeSession?.cardioBlocks.first,
+           let activity = preparation.runtimeSession.cardioBlocks.first,
            CardioRecordingPolicy.usesSessionScreen(activity) {
             activeWorkoutPresentationState.pendingCardioRecordingActivityID = activity.id
         }
@@ -1804,10 +1790,8 @@ private struct PendingTemplateFileTaskKey: Hashable {
 }
 
 private struct ActiveWorkoutStartPreparation: Sendable {
-    let sessionID: UUID
     let isExistingConflict: Bool
-    let runtimeSession: ActiveWorkoutRuntimeSession?
-    let previousPerformanceResolutionByExerciseID: [UUID: WorkoutPreviousPerformanceResolution]
+    let runtimeSession: ActiveWorkoutRuntimeSession
     let firstRenderSnapshot: ActiveWorkoutPreparedFirstRenderSnapshot?
 }
 

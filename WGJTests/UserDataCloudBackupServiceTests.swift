@@ -1847,7 +1847,7 @@ final class UserDataCloudBackupServiceTests: XCTestCase {
             pageSize: 10
         )
 
-        let rows = try XCTUnwrap(loaded.completedSessions.first?.summaryRows)
+        let rows = try XCTUnwrap(loaded.page.sections.first?.cards.first?.summaryRows)
         XCTAssertEqual(rows.map(\.exercise), ["1 x Lat Pulldown", "Bike"])
         XCTAssertNotEqual(rows.first?.bestSet, "-")
         XCTAssertEqual(rows.last?.bestSet, "10 min")
@@ -1897,23 +1897,20 @@ final class UserDataCloudBackupServiceTests: XCTestCase {
             selectedDayFilter: nil,
             pageSize: 2
         )
-        XCTAssertEqual(firstPage.completedSessions.map(\.name), ["Recent", "Middle"])
-        XCTAssertTrue(firstPage.hasMorePages)
-        XCTAssertEqual(firstPage.completedSessions.flatMap(\.summaryRows).count, 2)
+        let firstCards = firstPage.page.sections.flatMap(\.cards)
+        XCTAssertEqual(firstCards.map(\.name), ["Recent", "Middle"])
+        XCTAssertEqual(firstCards.flatMap(\.summaryRows).count, 2)
 
-        let lastLoaded = try XCTUnwrap(firstPage.completedSessions.last)
         let secondPage = try HistoryOverviewSnapshotLoader.loadPage(
             modelContext: context,
-            after: WorkoutSessionPageCursor(
-                completedAt: lastLoaded.displayDate,
-                sessionID: lastLoaded.id
-            ),
+            after: try XCTUnwrap(firstPage.page.nextCursor),
             pageSize: 2
         )
-        XCTAssertEqual(secondPage.completedSessions.map(\.name), ["Old"])
-        XCTAssertFalse(secondPage.hasMorePages)
-        XCTAssertEqual(secondPage.completedSessions.first?.summaryRows.first?.exercise, "1 x Exercise 2")
-        XCTAssertNotEqual(secondPage.completedSessions.first?.summaryRows.first?.bestSet, "-")
+        let secondCards = secondPage.sections.flatMap(\.cards)
+        XCTAssertEqual(secondCards.map(\.name), ["Old"])
+        XCTAssertNil(secondPage.nextCursor)
+        XCTAssertEqual(secondCards.first?.summaryRows.first?.exercise, "1 x Exercise 2")
+        XCTAssertNotEqual(secondCards.first?.summaryRows.first?.bestSet, "-")
     }
 
     func testHistoryQueriesUseDisplayedCompletionDayForOvernightWorkouts() throws {

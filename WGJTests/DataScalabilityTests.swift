@@ -498,6 +498,21 @@ final class DataScalabilityTests: XCTestCase {
         XCTAssertTrue(entries.allSatisfy { $0.totalReps == 40 && $0.totalWeightedVolumeInKilograms == 2400 })
         XCTAssertFalse(read.hasChanges)
         XCTAssertFalse(try HistoryProjectionRepository(modelContext: read).needsBackfill())
+        if !verifyRestore {
+            let requests = (0..<6).map { exercise in
+                WorkoutPreviousPerformanceRequest(id: UUID(), catalogExerciseUUID: "exercise-\(exercise)",
+                    templateExerciseID: nil, drafts: Array(repeating: .init(), count: 5))
+            }
+            let lookupStarted = ContinuousClock.now
+            let previous = try WorkoutPreviousPerformanceLookup(modelContext: ModelContext(container)).load(
+                requests: requests, templateID: nil, before: .distantFuture, excludingSessionID: UUID()
+            )
+            print("WGJ previous sets: \(workouts) workouts; \(lookupStarted.duration(to: .now))")
+            for (index, request) in requests.enumerated() {
+                XCTAssertEqual(previous[request.id]?.previousBySetIndex.count, 5)
+                XCTAssertEqual(previous[request.id]?.previous(at: 4)?.weight, Double(60 + index))
+            }
+        }
         let initialStarted = ContinuousClock.now
         let first = try BackupExportPlan.build(container: container, previous: nil)
         let initialDuration = initialStarted.duration(to: .now)

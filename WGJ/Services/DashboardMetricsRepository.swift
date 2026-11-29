@@ -24,7 +24,8 @@ nonisolated struct DashboardMetricsRepository {
     let context: ModelContext
     let calendar: Calendar
 
-    func snapshot(request: DashboardMetricsRequest? = nil) throws -> MetricsSnapshotCache {
+    func snapshot(request: DashboardMetricsRequest? = nil, completedSessions: [WorkoutSession]? = nil) throws -> MetricsSnapshotCache {
+        try Task.checkCancellation()
         let request = request ?? .full(calendar: calendar)
         let muscleEnd = request.muscleWeek.flatMap { calendar.date(byAdding: .weekOfYear, value: 1, to: $0) }
         func needsMuscles(_ date: Date) -> Bool {
@@ -33,7 +34,7 @@ nonisolated struct DashboardMetricsRepository {
             return date >= start && date < end
         }
         let repository = WorkoutSessionRepository(modelContext: context)
-        let sessions = try repository.completedSessions()
+        let sessions = try completedSessions ?? repository.completedSessions()
         let visible = Set(sessions.map(\.id))
         let dirty = sessions.filter {
             $0.projectionVersion != HistoryProjectionRepository.currentVersion || $0.projectionSourceUpdatedAt != $0.updatedAt
@@ -46,6 +47,7 @@ nonisolated struct DashboardMetricsRepository {
         let needsAllPayloads = request.records || request.history || request.allMuscleWeeks
         if needsAllPayloads { descriptor.propertiesToFetch.append(\.payload) }
         let rows = try context.fetch(descriptor)
+        try Task.checkCancellation()
         var entries: [(String, CompletedExerciseHistoryEntry)] = []
         if !dirtyIDs.isEmpty {
             let exercises = try repository.sessionExercises(sessionIDs: dirtyIDs)
@@ -59,6 +61,7 @@ nonisolated struct DashboardMetricsRepository {
             let activities = try repository.sessionCardioBlocks(sessionIDs: dirtyIDs).filter(\.isCompleted)
             let activitiesBySession = Dictionary(grouping: activities, by: \.sessionID)
             for session in dirty {
+                try Task.checkCancellation()
                 let exercises = exercisesBySession[session.id, default: []]
                 let facts = exercises.isEmpty ? persistedBySession[session.id, default: []] : HistoryProjectionSnapshotBuilder.Source(
                     session: session, exercises: exercises.map { ($0, setsByExercise[$0.id, default: []]) },
@@ -77,13 +80,14 @@ nonisolated struct DashboardMetricsRepository {
         var frequency: [String: CollectedExerciseFrequency] = [:]
         var history: [String: [CompletedExerciseHistoryEntry]] = [:]
         var muscles: [Date: [ExerciseBodyMapRegion: Double]] = [:]
-        let heatmapExerciseIDs = Set(rows.filter {
-            needsMuscles($0.completedAt)
-        }.map(\.catalogExerciseUUID)).union(entries.filter {
-            needsMuscles($0.1.completedAt)
-        }.map(\.0))
-        let mappings = heatmapExerciseIDs.isEmpty ? [:] : try WorkoutMuscleHeatmapBuilder.catalogMappings(
-            modelContext: context, catalogExerciseUUIDs: heatmapExerciseIDs)
+        let mappings: [String: WorkoutMuscleHeatmapCatalogMapping]
+        if request.allMuscleWeeks || request.muscleWeek != nil {
+            let ids = Set(rows.lazy.filter { needsMuscles($0.completedAt) }.map(\.catalogExerciseUUID))
+                .union(entries.lazy.filter { needsMuscles($0.1.completedAt) }.map(\.0))
+            mappings = try WorkoutMuscleHeatmapBuilder.catalogMappings(modelContext: context, catalogExerciseUUIDs: ids)
+        } else {
+            mappings = [:]
+        }
 
         func ingest(_ exercise: String, date: Date, entry: CompletedExerciseHistoryEntry?) {
             if request.frequency {
@@ -142,25 +146,26 @@ nonisolated struct DashboardMetricsRepository {
             }
         }
         let validRows = rows.filter { visible.contains($0.sessionID) && !dirtyIDs.contains($0.sessionID) }
-        var seenExercises: Set<String> = []
-        let payloadKeys = Set(validRows.compactMap { row -> String? in
-            let latest = seenExercises.insert(row.catalogExerciseUUID).inserted
-            return needsAllPayloads || needsMuscles(row.completedAt)
-                || (request.frequency && latest) ? row.key : nil
-        })
-        // Fetch the selected payloads together, avoiding one fault/query per visible row.
-        let payloadRows: [ExerciseSessionSummary]
-        if needsAllPayloads { payloadRows = validRows }
-        else if payloadKeys.isEmpty { payloadRows = [] }
-        else {
-            var payloadDescriptor = FetchDescriptor<ExerciseSessionSummary>(predicate: #Predicate { payloadKeys.contains($0.key) })
-            payloadDescriptor.propertiesToFetch = [\.key, \.payload]
-            payloadRows = try context.fetch(payloadDescriptor)
+        var selectedPayloads: [String: Data] = [:]
+        if !needsAllPayloads {
+            var seenExercises: Set<String> = []
+            let payloadKeys = Set(validRows.compactMap { row -> String? in
+                let latest = request.frequency && seenExercises.insert(row.catalogExerciseUUID).inserted
+                return needsMuscles(row.completedAt) || latest ? row.key : nil
+            })
+            if !payloadKeys.isEmpty {
+                // Fetch the selected payloads together, avoiding one fault per visible row.
+                var descriptor = FetchDescriptor<ExerciseSessionSummary>(predicate: #Predicate { payloadKeys.contains($0.key) })
+                descriptor.propertiesToFetch = [\.key, \.payload]
+                let payloadRows = try context.fetch(descriptor)
+                selectedPayloads = Dictionary(payloadRows.map { ($0.key, $0.payload) }, uniquingKeysWith: { first, _ in first })
+            }
         }
-        let payloads = Dictionary(payloadRows.map { ($0.key, $0.payload) }, uniquingKeysWith: { first, _ in first })
         let decoder = JSONDecoder()
         for row in validRows {
-            let entry = try payloads[row.key].map { try decoder.decode(CompletedExerciseHistoryEntry.self, from: $0) }
+            try Task.checkCancellation()
+            let payload = needsAllPayloads ? row.payload : selectedPayloads[row.key]
+            let entry = try payload.map { try decoder.decode(CompletedExerciseHistoryEntry.self, from: $0) }
             ingest(row.catalogExerciseUUID, date: row.completedAt, entry: entry)
         }
         for (exercise, entry) in entries { ingest(exercise, date: entry.completedAt, entry: entry) }

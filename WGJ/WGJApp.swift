@@ -164,6 +164,16 @@ struct WGJApp: App {
                 }
             }
             template.exercises = [exercise]
+            if ProcessInfo.processInfo.arguments.contains("UITEST_TEMPLATE_ROTATION") {
+                exercise.components = [
+                    TemplateExerciseComponent(templateExerciseID: exercise.id, catalogExerciseUUID: "ui-test-bench",
+                        exerciseNameSnapshot: "Bench Press", categorySnapshot: "Strength", muscleSummarySnapshot: "Chest",
+                        templateExercise: exercise),
+                    TemplateExerciseComponent(templateExerciseID: exercise.id, catalogExerciseUUID: "ui-test-incline",
+                        exerciseNameSnapshot: "Incline Press", categorySnapshot: "Strength", muscleSummarySnapshot: "Chest",
+                        sortOrder: 1, templateExercise: exercise)
+                ]
+            }
             if ProcessInfo.processInfo.arguments.contains("UITEST_SEED_SUPERSET") {
                 context.autosaveEnabled = false
                 let roundRest = ProcessInfo.processInfo.arguments.contains("UITEST_SUPERSET_SHORT_REST") ? 15 : 75

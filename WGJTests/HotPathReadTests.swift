@@ -47,71 +47,119 @@ final class HotPathReadTests: XCTestCase {
             let pageBaseRevision = controller.snapshotRevision
             let pendingPage = try HistoryOverviewSnapshotLoader.loadPage(
                 modelContext: context, after: try XCTUnwrap(controller.pageCursor),
-                pageSize: 1, existingSessions: controller.completedSessions
+                pageSize: 1
             )
             newest.archivedAt = Date(timeIntervalSince1970: 400)
             try context.save()
             controller.apply(try HistoryOverviewSnapshotLoader.load(
                 modelContext: context, selectedDayFilter: nil, pageSize: 1
             ))
-            let refreshedIDs = controller.completedSessions.map(\.id)
-            let refreshedCards = controller.snapshot.sections.flatMap(\.cards)
+            let refreshedSections = controller.sections
             let refreshedCounts = controller.calendarWorkoutCountsByDay
             let refreshedRevision = controller.snapshotRevision
 
             // The old page finishes after the reload has published.
             XCTAssertFalse(controller.applyAppendedPage(pendingPage, basedOn: pageBaseRevision))
-            XCTAssertEqual(controller.completedSessions.map(\.id), refreshedIDs)
-            XCTAssertEqual(controller.snapshot.sections.flatMap(\.cards), refreshedCards)
+            XCTAssertEqual(controller.sections, refreshedSections)
             XCTAssertEqual(controller.calendarWorkoutCountsByDay, refreshedCounts)
             XCTAssertEqual(controller.snapshotRevision, refreshedRevision)
-            XCTAssertFalse(controller.completedSessions.contains { $0.id == newest.id })
+            XCTAssertFalse(controller.sections.flatMap(\.cards).contains { $0.sessionID == newest.id })
 
             // Rejecting the stale result must still allow a fresh page to load.
             let freshPage = try HistoryOverviewSnapshotLoader.loadPage(
                 modelContext: context, after: try XCTUnwrap(controller.pageCursor),
-                pageSize: 1, existingSessions: controller.completedSessions
+                pageSize: 1
             )
             XCTAssertTrue(controller.applyAppendedPage(freshPage, basedOn: refreshedRevision))
-            XCTAssertEqual(controller.completedSessions.count, 2)
+            XCTAssertEqual(controller.sections.flatMap(\.cards).count, 2)
             XCTAssertFalse(controller.hasMorePages)
         }
     }
 
-    func testHistoryPagePreparesCombinedSnapshotWithoutDuplicates() throws {
+    func testHistoryPagesAppendOnlyNewCardsAndCombineTheirSharedMonth() throws {
         try withDiskContext { context in
-            let old = insertWorkout(context, at: 100, exerciseUUID: "bench", weight: 50)
-            let middle = insertWorkout(context, at: 200, exerciseUUID: "bench", weight: 60)
-            let newest = insertWorkout(context, at: 300, exerciseUUID: "bench", weight: 70)
+            let old = insertWorkout(context, at: 1_698_500_000, exerciseUUID: "bench", weight: 50)
+            let middle = insertWorkout(context, at: 1_700_000_000, exerciseUUID: "bench", weight: 60)
+            let newest = insertWorkout(context, at: 1_700_000_100, exerciseUUID: "bench", weight: 70)
+            let earliest = insertWorkout(context, at: 1_695_000_000, exerciseUUID: "bench", weight: 40)
             try context.save()
             let first = try HistoryOverviewSnapshotLoader.load(
                 modelContext: context, selectedDayFilter: nil, pageSize: 1
             )
             let controller = HistoryOverviewController()
             controller.apply(first)
+            let cursor = try XCTUnwrap(controller.pageCursor)
             let next = try HistoryOverviewSnapshotLoader.loadPage(
                 modelContext: context,
-                after: WorkoutSessionPageCursor(completedAt: newest.endedAt!, sessionID: newest.id),
-                pageSize: 1, existingSessions: first.completedSessions
+                after: cursor,
+                pageSize: 2
             )
+            XCTAssertEqual(next.sections.flatMap(\.cards).map(\.sessionID), [middle.id, old.id])
             controller.applyAppendedPage(next, basedOn: controller.snapshotRevision)
-            XCTAssertEqual(controller.completedSessions.map(\.id), [newest.id, middle.id])
-            XCTAssertEqual(controller.snapshot.sections.flatMap(\.cards).map(\.sessionID), [newest.id, middle.id])
+            XCTAssertEqual(controller.sections.map { $0.cards.map(\.sessionID) }, [[newest.id, middle.id], [old.id]])
             XCTAssertTrue(controller.hasMorePages)
+            // Repeated rows must leave both the rendered list and the fetch cursor valid.
+            controller.applyAppendedPage(next, basedOn: controller.snapshotRevision)
+            XCTAssertEqual(controller.sections.flatMap(\.cards).map(\.sessionID), [newest.id, middle.id, old.id])
+            XCTAssertEqual(controller.pageCursor?.sessionID, old.id)
+            XCTAssertEqual(controller.calendarWorkoutCountsByDay, first.calendarWorkoutCountsByDay)
             let last = try HistoryOverviewSnapshotLoader.loadPage(
                 modelContext: context, after: try XCTUnwrap(controller.pageCursor),
-                pageSize: 1, existingSessions: controller.completedSessions
+                pageSize: 1
             )
             controller.applyAppendedPage(last, basedOn: controller.snapshotRevision)
-            XCTAssertEqual(controller.completedSessions.map(\.id), [newest.id, middle.id, old.id])
+            XCTAssertEqual(controller.sections.flatMap(\.cards).map(\.sessionID), [newest.id, middle.id, old.id, earliest.id])
             XCTAssertFalse(controller.hasMorePages)
-            let repeated = try HistoryOverviewSnapshotLoader.loadPage(
-                modelContext: context,
-                after: WorkoutSessionPageCursor(completedAt: newest.endedAt!, sessionID: newest.id),
-                pageSize: 1, existingSessions: controller.completedSessions
-            )
-            XCTAssertEqual(repeated.completedSessions.map(\.id), [newest.id, middle.id, old.id])
             XCTAssertFalse(context.hasChanges)
+        }
+    }
+
+    func testRebasingSelectedDayPreservesSeparatelyBrowsedMonth() throws {
+        var newYork = Calendar(identifier: .gregorian)
+        newYork.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        var stockholm = newYork
+        stockholm.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Stockholm"))
+        let october15 = DateComponents(year: 2026, month: 10, day: 15)
+        let november1 = DateComponents(year: 2026, month: 11, day: 1)
+        var selection = HistoryCalendarSelection(
+            calendar: newYork, displayedMonth: try XCTUnwrap(newYork.date(from: november1)),
+            selectedDay: try XCTUnwrap(newYork.date(from: october15))
+        )
+        XCTAssertTrue(selection.updateCalendar(stockholm))
+        XCTAssertEqual(selection.selectedDay, stockholm.date(from: october15))
+        XCTAssertEqual(selection.displayedMonth, stockholm.date(from: november1))
+        XCTAssertFalse(selection.updateCalendar(stockholm))
+    }
+
+    func testHistoryPagesCannotMixCalendarTimeZones() throws {
+        try withDiskContext { context in
+            let older = insertWorkout(context, at: 1_700_000_000, exerciseUUID: "bench", weight: 50)
+            let newer = insertWorkout(context, at: 1_700_000_100, exerciseUUID: "bench", weight: 60)
+            try context.saveWithRecoveryProtection()
+
+            var newYork = Calendar(identifier: .gregorian)
+            newYork.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+            var stockholm = newYork
+            stockholm.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Stockholm"))
+            let controller = HistoryOverviewController()
+            controller.apply(try HistoryOverviewSnapshotLoader.load(
+                modelContext: context, selectedDayFilter: nil, pageSize: 1, calendar: newYork
+            ))
+
+            let stockholmPage = try HistoryOverviewSnapshotLoader.loadPage(
+                modelContext: context, after: try XCTUnwrap(controller.pageCursor), pageSize: 1, calendar: stockholm
+            )
+            XCTAssertNotEqual(controller.sections.first?.id, stockholmPage.sections.first?.id)
+            XCTAssertFalse(controller.applyAppendedPage(stockholmPage, basedOn: controller.snapshotRevision))
+            XCTAssertEqual(controller.sections.flatMap(\.cards).map(\.sessionID), [newer.id])
+
+            controller.apply(try HistoryOverviewSnapshotLoader.load(
+                modelContext: context, selectedDayFilter: nil, pageSize: 1, calendar: stockholm
+            ))
+            XCTAssertTrue(controller.applyAppendedPage(stockholmPage, basedOn: controller.snapshotRevision))
+            XCTAssertEqual(controller.sections.count, 1)
+            XCTAssertEqual(controller.sections.flatMap(\.cards).map(\.sessionID), [newer.id, older.id])
+            XCTAssertEqual(controller.calendarWorkoutCountsByDay, [stockholm.startOfDay(for: try XCTUnwrap(newer.endedAt)): 2])
         }
     }
 
@@ -126,6 +174,29 @@ final class HotPathReadTests: XCTestCase {
         XCTAssertNil(data)
         let normalRead = await ExerciseImageDiskWorker.shared.readData(from: url)
         XCTAssertEqual(normalRead, Data([1, 2, 3]))
+    }
+
+    func testPreviousPerformanceReadsLegacyWorkoutsWithScalarLinksFromDisk() throws {
+        try withDiskContext { context in
+            _ = insertWorkout(context, at: 100, exerciseUUID: "bench", weight: 50)
+            let legacy = insertWorkout(context, at: 250, exerciseUUID: "bench", weight: 60)
+            legacy.endedAt = nil // The older format uses the start date, which is 200 here.
+            _ = insertWorkout(context, at: 300, exerciseUUID: "row", weight: 70)
+            try context.saveWithRecoveryProtection()
+
+            let read = ModelContext(context.container)
+            let bench = WorkoutPreviousPerformanceRequest(id: UUID(), catalogExerciseUUID: "bench",
+                templateExerciseID: nil, drafts: [.init()])
+            let unusedExercise = WorkoutPreviousPerformanceRequest(id: UUID(), catalogExerciseUUID: "squat",
+                templateExerciseID: nil, drafts: [.init()])
+            let results = try WorkoutPreviousPerformanceLookup(modelContext: read).load(
+                requests: [bench, unusedExercise], templateID: nil,
+                before: Date(timeIntervalSince1970: 225), excludingSessionID: UUID()
+            )
+            XCTAssertEqual(results[bench.id]?.previous(at: 0)?.weight, 60)
+            XCTAssertEqual(results[unusedExercise.id]?.previousBySetIndex, [:])
+            XCTAssertFalse(read.hasChanges)
+        }
     }
 
     func testPreviousSetsPreferLatestCanonicalRowsAndExcludeHiddenFutureAndActiveWorkouts() throws {

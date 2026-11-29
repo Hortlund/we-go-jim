@@ -1411,7 +1411,7 @@ nonisolated final class WorkoutSessionRepository {
         return Array(Self.orderedByDisplayedCompletionDate(candidates).prefix(limit))
     }
 
-    private static func orderedByDisplayedCompletionDate(_ sessions: [WorkoutSession]) -> [WorkoutSession] {
+    static func orderedByDisplayedCompletionDate(_ sessions: [WorkoutSession]) -> [WorkoutSession] {
         sessions.sorted { lhs, rhs in
             let lhsCompletedAt = lhs.endedAt ?? lhs.startedAt
             let rhsCompletedAt = rhs.endedAt ?? rhs.startedAt

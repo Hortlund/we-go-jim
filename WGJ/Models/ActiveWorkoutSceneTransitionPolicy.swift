@@ -104,13 +104,6 @@ nonisolated enum ActiveWorkoutInteractionWorkPolicy {
         scenePhase == .active
     }
 
-    static func shouldRunNonCriticalInteractionWork(
-        scenePhase: ScenePhase,
-        isMetricInputFocused: Bool
-    ) -> Bool {
-        shouldRunNonCriticalInteractionWork(scenePhase: scenePhase) && !isMetricInputFocused
-    }
-
     static func previousPerformanceHydrationDelay(
         isRunningTests: Bool = AppRuntimeConfig.isRunningTests,
         environment: [String: String] = ProcessInfo.processInfo.environment

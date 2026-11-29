@@ -1484,21 +1484,14 @@ nonisolated enum ActiveWorkoutRuntimeFirstRenderSnapshotBuilder {
 
         let catalogMatchesByUUID = try ExerciseCatalogRepository(modelContext: modelContext)
             .exerciseSnapshotMap(for: Array(Set(exercises.map(\.catalogExerciseUUID))))
-        let previousResolutions = try WorkoutPreviousPerformanceLookup(modelContext: modelContext).load(
-            requests: exercises.map { .init(id: $0.id, catalogExerciseUUID: $0.catalogExerciseUUID,
-                templateExerciseID: $0.templateExerciseID, drafts: $0.setDrafts) },
-            templateID: session.templateID, before: session.startedAt, excludingSessionID: session.id
-        )
 
         var draftsByExerciseID: [UUID: [WorkoutSessionSetDraft]] = [:]
         var restsByExerciseID: [UUID: Int] = [:]
         var notesByExerciseID: [UUID: String] = [:]
-        var previousResolutionByExerciseID: [UUID: WorkoutPreviousPerformanceResolution] = [:]
 
         draftsByExerciseID.reserveCapacity(exercises.count)
         restsByExerciseID.reserveCapacity(exercises.count)
         notesByExerciseID.reserveCapacity(exercises.count)
-        previousResolutionByExerciseID.reserveCapacity(exercises.count)
 
         for exercise in exercises {
             let drafts = normalizedDraftsForActiveLogging(
@@ -1508,7 +1501,6 @@ nonisolated enum ActiveWorkoutRuntimeFirstRenderSnapshotBuilder {
             draftsByExerciseID[exercise.id] = drafts
             restsByExerciseID[exercise.id] = exercise.restSeconds
             notesByExerciseID[exercise.id] = exercise.notes
-            previousResolutionByExerciseID[exercise.id] = previousResolutions[exercise.id] ?? .resolved([:])
         }
 
         return ActiveWorkoutPreparedFirstRenderSnapshot(
@@ -1516,7 +1508,7 @@ nonisolated enum ActiveWorkoutRuntimeFirstRenderSnapshotBuilder {
             restsByExerciseID: restsByExerciseID,
             notesByExerciseID: notesByExerciseID,
             catalogMatchesByUUID: catalogMatchesByUUID,
-            previousResolutionByExerciseID: previousResolutionByExerciseID
+            previousResolutionByExerciseID: [:]
         )
     }
 
