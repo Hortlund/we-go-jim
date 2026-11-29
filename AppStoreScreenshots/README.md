@@ -1,17 +1,19 @@
 # App Store assets
 
-Captured from the running app on 9 October 2026. Workout data is fictional; the showcase profile uses hortlund's chosen name, supplied avatar, and Leg Day Survivor badge. The screenshots show the actual interface; they contain no generated UI, device frames, or promotional overlays.
+The iPhone and iPad sets were captured on 9 October 2026. The iPhone Duo sets were captured on 29 November 2026 from WGJ 1.6.0 (build 1). Workout data is fictional. The showcase profile uses hortlund's chosen name, supplied avatar, and Leg Day Survivor badge. All screenshots show the running app without device frames or promotional overlays.
 
 ## Upload files
 
 Product page header and search-result artwork are in [AppStoreCreative](../AppStoreCreative/README.md). Upload those to their dedicated creative slots, separately from the screenshots and previews below.
 
-| Device slot | Screenshots | App previews |
+| Device or display | Screenshots | App previews |
 | --- | --- | --- |
 | iPhone 6.1 / 6.3 inch | [10 portrait PNGs](iPhone), 1206 × 2622 | [3 MP4s](../AppStorePreviews/iPhone), 886 × 1920 |
 | iPad 12.9 / 13 inch | [10 portrait PNGs](iPad), 2064 × 2752 | [3 MP4s](../AppStorePreviews/iPad), 1200 × 1600 |
+| iPhone Duo outer display, folded | [10 portrait PNGs](iPhoneDuo-Outer), 1398 × 2034 | — |
+| iPhone Duo inner display, unfolded | [10 landscape PNGs](iPhoneDuo-Inner), 2853 × 2007 | — |
 
-Review the sets together: [iPhone contact sheet](iPhone-overview.jpg) · [iPad contact sheet](iPad-overview.jpg). These two overview JPEGs are for review only; upload the individual PNGs from the device folders.
+Review the sets on the [iPhone](iPhone-overview.jpg), [iPad](iPad-overview.jpg), [Duo outer](iPhoneDuo-Outer-overview.jpg), and [Duo inner](iPhoneDuo-Inner-overview.jpg) contact sheets. Upload the individual PNGs from the device folders. Preview the Duo product page in App Store Connect to check the selected assets and their order. [Apple's App Store asset best practices](https://developer.apple.com/app-store/asset-best-practices/)
 
 An **app preview** is a short video demonstrating the app in use. Apple allows up to three per device size and language; three is a maximum, not a requirement. These previews use actual simulator recordings, cut between actions at their original speed, with a silent stereo AAC track. They demonstrate set logging, the training Journey, and exercise progress.
 
@@ -27,13 +29,15 @@ Apple references: [screenshot specifications](https://developer.apple.com/help/a
 
 ## Screenshot content
 
-Both sets contain Start Workout, a template preview, completed set logging with a rest timer, profile highlights, weekly goals and muscle coverage, workout history, the training Journey, the exercise library, and an exercise progress chart. The tenth view is the year recap on iPhone and the September workout breakdown on iPad. The iPad uses its own native layout.
+All four sets contain Start Workout, a template preview, completed set logging with a rest timer, profile highlights, weekly goals and muscle coverage, workout history, the training Journey, the exercise library, and an exercise progress chart. The remaining view is the year recap in the iPhone and Duo sets and the September workout breakdown in the iPad set. The Duo sets use the same filenames and scenes as the regular iPhone set.
 
 For a marketing-first order, lead with **05-muscle-heatmap**, **03-log-workout**, and **02-template-preview**, followed by Journey and progress. The repository README uses those three feature views.
 
 ## Recreate the capture data
 
-Use dedicated simulators with no personal data. The capture devices were an iPhone 18 Pro and an iPad Pro 13-inch (M5), both running iOS/iPadOS 27.0. Capture the native framebuffer with `xcrun simctl io <UDID> screenshot <path>.png`; the MCP screenshot preview is downscaled and should not be uploaded.
+Use dedicated simulators with no personal data. The original capture devices were an iPhone 18 Pro and an iPad Pro 13-inch (M5), both running iOS/iPadOS 27.0. The Duo captures used the iPhone Duo simulator in Xcode 27.2. Capture the native framebuffer with `xcrun simctl io <UDID> screenshot <path>.png`.
+
+On iPhone Duo, use **Closed** in Device Hub for the outer display and **Open** for the inner display in landscape. Use `xcrun simctl io <UDID> enumerate` to identify the displays. On the capture simulator, the screenshot selectors were `--display=1` for the outer display and `--display=3` for the inner display. [Apple's Device Hub guide](https://developer.apple.com/documentation/xcode/interacting-with-your-app-in-device-hub)
 
 Build the **WGJ Dev** scheme in **Debug**, overriding `WGJ_APP_DISPLAY_NAME=We Go Jim` so the iPad status bar uses the public app name. Install the resulting app and launch `se.highball.WeGoJim.dev` with:
 
