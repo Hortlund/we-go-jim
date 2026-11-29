@@ -71,6 +71,83 @@ final class CloudBackupProgressUITests: XCTestCase {
     }
 
     @MainActor
+    func testBackupReviewBannerShowsBothCopiesAndConfirmsRestoreSeparately() {
+        let app = launch("REVIEW")
+        let banner = app.buttons["cloud-backup-review-banner"]
+        XCTAssertTrue(banner.waitForExistence(timeout: 8))
+        banner.tap()
+
+        let backup = app.buttons["cloud-backup-review-device"]
+        XCTAssertTrue(backup.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["This iPhone"].exists)
+        XCTAssertTrue(app.staticTexts["iCloud"].exists)
+        XCTAssertTrue(app.staticTexts["cloud-backup-review-date"].exists)
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = "Backup review on a transferred iPhone"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
+        backup.tap()
+        let backupConfirmation = app.alerts["Back up this iPhone?"]
+        XCTAssertTrue(backupConfirmation.waitForExistence(timeout: 3))
+        XCTAssertTrue(backupConfirmation.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "becomes the previous backup")).firstMatch.exists)
+        backupConfirmation.buttons["Cancel"].tap()
+
+        app.buttons["cloud-backup-review-restore"].tap()
+        let restoreConfirmation = app.alerts["Replace the data on this iPhone?"]
+        XCTAssertTrue(restoreConfirmation.waitForExistence(timeout: 3))
+        XCTAssertTrue(restoreConfirmation.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "will be removed")).firstMatch.exists)
+        restoreConfirmation.buttons["Cancel"].tap()
+        app.buttons["cloud-backup-review-later"].tap()
+        XCTAssertFalse(backup.waitForExistence(timeout: 1))
+    }
+
+    @MainActor
+    func testWorkoutRecapOpensBackupReviewAfterItDismisses() {
+        let app = launch("REVIEW_WORKOUT")
+        let review = app.buttons["workout-completion-review-backup"]
+        XCTAssertTrue(review.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Workout saved on this iPhone"].exists)
+        review.tap()
+        let backup = app.buttons["cloud-backup-review-device"]
+        XCTAssertTrue(backup.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["workout-completion-confirm-button"].exists)
+
+        backup.tap()
+        let confirmation = app.alerts["Back up this iPhone?"]
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 3))
+        confirmation.buttons["Back Up This iPhone"].tap()
+        let done = app.buttons["cloud-backup-progress-done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Backup complete"].exists)
+        done.tap()
+    }
+
+    @MainActor
+    func testAccountSwitchDismissesRestoreConfirmationAndRefreshesTheReview() {
+        let app = launch("REVIEW_ACCOUNT_CHANGE")
+        let banner = app.buttons["cloud-backup-review-banner"]
+        XCTAssertTrue(banner.waitForExistence(timeout: 8))
+        banner.tap()
+
+        let restore = app.buttons["cloud-backup-review-restore"]
+        XCTAssertTrue(restore.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["iCloud, 1"].exists)
+        restore.tap()
+        let confirmation = app.alerts["Replace the data on this iPhone?"]
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 3))
+
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(app.staticTexts["iCloud, 3"].waitForExistence(timeout: 8))
+        XCTAssertFalse(confirmation.exists)
+
+        restore.tap()
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 3))
+        confirmation.buttons["Cancel"].tap()
+    }
+
+    @MainActor
     private func launch(_ scenario: String) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments = ["UITEST_SKIP_SPLASH", "UITEST_IN_MEMORY_STORE", "UITEST_RESET_ACTIVE_WORKOUT_SNAPSHOT", "UITEST_BACKUP_PROGRESS_\(scenario)"]

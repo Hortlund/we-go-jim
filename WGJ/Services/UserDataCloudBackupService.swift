@@ -16,6 +16,29 @@ nonisolated struct UserDataCloudBackupRemoteMetadata: Codable, Equatable, Sendab
     var generation: String? = nil
 }
 
+nonisolated struct CloudBackupReview: Sendable {
+    let account: String
+    let remote: UserDataCloudBackupRemoteMetadata?
+    let local: UserDataCloudBackupContentSummary
+    let backupRestriction: BackupRestriction?
+
+    enum BackupRestriction: Equatable, Sendable {
+        case differentAccount
+        case protectExistingBackup
+    }
+
+    enum Choice: Equatable, Sendable {
+        case backUpDevice
+        case restoreCloud
+    }
+
+    struct Selection: Sendable {
+        let choice: Choice
+        let review: CloudBackupReview
+        let sessionRevision: Int
+    }
+}
+
 nonisolated struct UserDataCloudBackupRemoteSnapshot: Equatable, Sendable {
     var updatedAt: Date
     var contentSummary: UserDataCloudBackupContentSummary
@@ -283,7 +306,7 @@ nonisolated enum CloudBackupStatusCheckScheduler {
         guard AppRuntimeConfig.canUseConfiguredCloudKitContainer else { return nil }
 
         return Task.detached(priority: .utility) {
-            await checkMetadata(isStartup: isStartup, state: AppRuntimeState.shared) {
+            await checkMetadata(isStartup: isStartup, state: AppRuntimeState.shared, container: container) {
                 try await UserDataCloudBackupService(
                     localContainer: container,
                     backupStore: CloudKitUserDataCloudBackupStore()
@@ -296,6 +319,7 @@ nonisolated enum CloudBackupStatusCheckScheduler {
     static func checkMetadata(
         isStartup: Bool,
         state: AppRuntimeState,
+        container: ModelContainer? = nil,
         fetchMetadata: @Sendable () async throws -> UserDataCloudBackupRemoteMetadata?
     ) async {
         guard !Task.isCancelled else { return }
@@ -303,11 +327,12 @@ nonisolated enum CloudBackupStatusCheckScheduler {
         guard let revision = state.beginCloudBackupMetadataCheck(isStartup: isStartup) else { return }
         do {
             let metadata = try await fetchMetadata()
+            let needsReview = await needsReviewOfGeneration(metadata?.generation, container: container)
             guard !Task.isCancelled else {
                 state.finishUserDataSyncStatusCheck(previousStatus, matching: revision)
                 return
             }
-            state.finishCloudBackupMetadataCheck(metadata, matching: revision)
+            state.finishCloudBackupMetadataCheck(metadata, requiresReview: needsReview, matching: revision)
         } catch {
             state.finishUserDataSyncStatusCheck(
                 CloudBackupOperationErrorPolicy.isCancellation(error, taskWasCancelled: Task.isCancelled)
@@ -315,6 +340,12 @@ nonisolated enum CloudBackupStatusCheckScheduler {
                 matching: revision
             )
         }
+    }
+
+    @concurrent
+    private static func needsReviewOfGeneration(_ generation: String?, container: ModelContainer?) async -> Bool {
+        guard let generation, let container, let local = try? BackupLocalJournal.state(for: container) else { return false }
+        return generation != local.generation && generation != local.attemptedManifest?.generation
     }
 }
 
@@ -419,7 +450,13 @@ actor BoundaryCloudBackupExportQueue {
             }
             await MainActor.run {
                 guard AppRuntimeState.shared.cloudBackupSessionRevision == sessionRevision else { return }
-                AppRuntimeState.shared.updateUserDataSyncStatus(.degraded("Cloud backup failed after \(reason.failureDescription): \(error.localizedDescription)"))
+                if let safetyError = error as? UserDataCloudBackupSafetyError, safetyError.offersBackupReview {
+                    let localMutationAt = AppRuntimeState.shared.userDataSyncStatus.latestLocalMutationAt
+                    AppRuntimeState.shared.updateUserDataSyncStatus(.needsReview(localMutationAt: localMutationAt,
+                        backupAt: AppRuntimeState.shared.cloudBackupUpdatedAt))
+                } else {
+                    AppRuntimeState.shared.updateUserDataSyncStatus(.degraded("Cloud backup failed after \(reason.failureDescription): \(error.localizedDescription)"))
+                }
             }
         }
     }
@@ -458,18 +495,25 @@ nonisolated enum UserDataCloudBackupSafetyError: LocalizedError {
     case accountChanged
     case deletionPending
 
+    var offersBackupReview: Bool {
+        switch self {
+        case .emptyDevice, .remoteChanged, .unrelatedDevice, .accountChanged: true
+        case .deletionPending: false
+        }
+    }
+
     var errorDescription: String? {
         switch self {
         case .emptyDevice:
-            "Backup stopped to protect your iCloud saves. This device has no saved workouts, templates, or custom exercises. Restore your cloud backup before backing up this device."
+            "Review your iCloud backup before backing up this iPhone."
         case .unrelatedDevice:
-            "This device has not restored the current cloud backup. Restore it before making a new backup, or choose Use This Device’s Data in Settings → Storage to keep your local data and create a new backup."
+            "WGJ needs you to review this iPhone and the existing iCloud backup before backing up."
         case .deletionPending:
             "Cloud backup deletion has not finished. Retry Delete My Data before creating another backup."
         case .accountChanged:
-            "The iCloud account changed. Backup is paused to keep account data separate. Restore the backup for this account before continuing."
+            "The iCloud account changed. Check which iCloud account you want to use before continuing."
         case .remoteChanged:
-            "The cloud backup changed while preparing this upload. Nothing was uploaded. Check your cloud backup before trying again."
+            "The iCloud backup changed. Review the latest copy before continuing."
         }
     }
 }
@@ -514,25 +558,37 @@ nonisolated final class UserDataCloudBackupService {
     }
 
     @discardableResult
-    func exportCurrentBackup(replacingRemote: Bool = false, expectedSessionRevision: Int? = nil, showsProgress: Bool = false) async throws -> UserDataCloudBackupRemoteSnapshot {
+    func exportCurrentBackup(
+        replacingRemote: Bool = false, expectedSessionRevision: Int? = nil,
+        showsProgress: Bool = false, reviewedBackup: CloudBackupReview? = nil
+    ) async throws -> UserDataCloudBackupRemoteSnapshot {
         let center = await MainActor.run { [progressCenter] in progressCenter ?? CloudBackupProgressCenter.shared }
         let operation = await center.begin(kind: .backup, foreground: showsProgress || replacingRemote)
         let progress = await operation.reporter
         do {
-            let result = try await exportBackup(replacingRemote: replacingRemote, expectedSessionRevision: expectedSessionRevision, progress: progress)
+            let result = try await exportBackup(replacingRemote: replacingRemote, expectedSessionRevision: expectedSessionRevision,
+                reviewedBackup: reviewedBackup, progress: progress)
             await center.finish(operation, outcome: .success("Your saved data is backed up to iCloud."))
             return result
         } catch {
-            await center.finish(operation, outcome: .failure("Your data is still saved on this device. \(error.localizedDescription)"))
+            let message = "Your data is still saved on this iPhone. \(error.localizedDescription)"
+            let requiresReview = (error as? UserDataCloudBackupSafetyError)?.offersBackupReview == true
+            await center.finish(operation, outcome: requiresReview ? .reviewRequired(message) : .failure(message))
             throw error
         }
     }
 
-    private func exportBackup(replacingRemote: Bool, expectedSessionRevision: Int?, progress: CloudBackupProgressReporter) async throws -> UserDataCloudBackupRemoteSnapshot {
+    private func exportBackup(
+        replacingRemote: Bool, expectedSessionRevision: Int?, reviewedBackup: CloudBackupReview?, progress: CloudBackupProgressReporter
+    ) async throws -> UserDataCloudBackupRemoteSnapshot {
         let backupStore = backupStore.reportingProgress(progress)
         let trace = WGJPerformance.begin("backup.export")
         defer { WGJPerformance.end(trace) }
         if replacingRemote {
+            if let expectedSessionRevision,
+               await AppRuntimeState.shared.cloudBackupSessionRevision != expectedSessionRevision {
+                throw UserDataCloudBackupSafetyError.accountChanged
+            }
             // Persist the explicit choice before waiting behind a stalled download.
             // Its stale ticket can no longer enter the restore transaction.
             try LocalStoreWriteBarrier.exclusively {
@@ -570,10 +626,12 @@ nonisolated final class UserDataCloudBackupService {
         var state = try BackupLocalJournal.state(for: localContainer)
         let pending = try BackupLocalJournal.pending(for: localContainer)
         guard state.account == nil || state.account == account,
-              pending?.account == nil || pending?.account == account else {
+              pending?.account == nil || pending?.account == account,
+              reviewedBackup == nil || reviewedBackup?.account == account else {
             throw UserDataCloudBackupSafetyError.accountChanged
         }
         let remote = try await backupStore.fetchBackupMetadata()
+        if let reviewedBackup, reviewedBackup.remote != remote { throw UserDataCloudBackupSafetyError.remoteChanged }
         if let remote {
             let localSummary = try UserDataCloudBackupContentSummary.loadLocal(context: ModelContext(localContainer))
             if localSummary.wouldEraseRemoteContent(remote.contentSummary) { throw UserDataCloudBackupSafetyError.emptyDevice }
@@ -644,7 +702,7 @@ nonisolated final class UserDataCloudBackupService {
             try BackupLocalJournal.save(state, for: localContainer)
             progress(.uploading)
             try await WGJPerformance.measureAsync("backup.upload") {
-                try await archive.saveArchive(plan.manifest, chunkFiles: plan.chunkFiles, expectedGeneration: previous?.generation, expectedAccount: account)
+                try await archive.saveArchive(plan.manifest, chunkFiles: plan.chunkFiles, expectedRemote: remote, expectedAccount: account)
             }
             state.generation = plan.manifest.generation
             state.manifest = plan.manifest
@@ -706,6 +764,44 @@ nonisolated final class UserDataCloudBackupService {
         try await backupStore.fetchBackupMetadata()
     }
 
+    @concurrent
+    static func applyReview(
+        _ selection: CloudBackupReview.Selection, container: ModelContainer, store: any UserDataCloudBackupStoring
+    ) async throws {
+        let service = UserDataCloudBackupService(localContainer: container, backupStore: store)
+        switch selection.choice {
+        case .backUpDevice:
+            let snapshot = try await service.exportCurrentBackup(replacingRemote: true,
+                expectedSessionRevision: selection.sessionRevision, reviewedBackup: selection.review)
+            await AppRuntimeState.shared.recordSuccessfulCloudBackup(snapshot, sessionRevision: selection.sessionRevision)
+        case .restoreCloud:
+            _ = try await service.restoreLatestBackup(replacingLocalData: true,
+                reviewedBackup: selection.review, expectedSessionRevision: selection.sessionRevision)
+        }
+    }
+
+    @concurrent
+    func loadBackupReview() async throws -> CloudBackupReview {
+        let account = try await backupStore.accountIdentifier()
+        let remote = try await backupStore.fetchBackupMetadata()
+        guard try await backupStore.accountIdentifier() == account else {
+            throw UserDataCloudBackupSafetyError.accountChanged
+        }
+        try Task.checkCancellation()
+        let local = try UserDataCloudBackupContentSummary.loadLocal(context: ModelContext(localContainer))
+        let state = try BackupLocalJournal.state(for: localContainer)
+        let pending = try BackupLocalJournal.pending(for: localContainer)
+        let restriction: CloudBackupReview.BackupRestriction?
+        if (state.account != nil && state.account != account) || (pending?.account != nil && pending?.account != account) {
+            restriction = .differentAccount
+        } else if let remote, local.wouldEraseRemoteContent(remote.contentSummary) {
+            restriction = .protectExistingBackup
+        } else {
+            restriction = nil
+        }
+        return .init(account: account, remote: remote, local: local, backupRestriction: restriction)
+    }
+
     func deleteRemoteBackup() async throws {
         if let cloud = backupStore as? CloudKitUserDataCloudBackupStore {
             try await cloud.deleteBackup(additionalRecordNames: BackupLocalJournal.knownRecordNames(for: localContainer))
@@ -726,17 +822,24 @@ nonisolated final class UserDataCloudBackupService {
         )
     }
 
-    func restoreLatestBackup(replacingLocalData: Bool = false, previousGeneration: Bool = false) async throws -> UserDataCloudBackupRestoreResult? {
+    func restoreLatestBackup(
+        replacingLocalData: Bool = false, previousGeneration: Bool = false,
+        reviewedBackup: CloudBackupReview? = nil, expectedSessionRevision: Int? = nil
+    ) async throws -> UserDataCloudBackupRestoreResult? {
         // This intent must survive even the first account lookup failing or the
         // process exiting while offline. Only this explicit call may bind an
         // unknown account. A deferred unbound request needs a fresh user choice;
         // the account may have changed while the app was closed.
         let bindingSessionRevision = await AppRuntimeState.shared.cloudBackupSessionRevision
+        guard expectedSessionRevision == nil || expectedSessionRevision == bindingSessionRevision else {
+            throw UserDataCloudBackupSafetyError.accountChanged
+        }
         let request = try LocalStoreWriteBarrier.exclusively {
             try PersistentRestoreRecovery.requireHealthyStore(localContainer)
             try BackupLocalJournal.reconcileRestore(for: localContainer)
-            let request = BackupLocalJournal.RestoreRequest(account: nil,
-                replacingLocalData: replacingLocalData, previousGeneration: previousGeneration)
+            let request = BackupLocalJournal.RestoreRequest(account: reviewedBackup?.account,
+                replacingLocalData: replacingLocalData, previousGeneration: previousGeneration,
+                head: reviewedBackup?.remote, pinned: reviewedBackup != nil)
             // Explicit recovery choices supersede paused or downloading attempts.
             // The write barrier and transaction ticket prevent a stale commit.
             try BackupLocalJournal.saveRestore(request, for: localContainer)
@@ -775,7 +878,13 @@ nonisolated final class UserDataCloudBackupService {
             await center.finish(operation, outcome: result == nil ? .failure(message) : .success(message))
             return result
         } catch {
-            await center.finish(operation, outcome: .failure(error.localizedDescription))
+            let outcome: CloudBackupOperation.Outcome
+            if !original.previousGeneration, case UserDataCloudBackupSafetyError.remoteChanged = error {
+                outcome = .reviewRequired("The iCloud backup changed. Your data is still saved on this iPhone.")
+            } else {
+                outcome = .failure(error.localizedDescription)
+            }
+            await center.finish(operation, outcome: outcome)
             throw error
         }
     }

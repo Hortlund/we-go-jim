@@ -692,7 +692,7 @@ final class UserDataCloudBackupServiceTests: XCTestCase {
             contentsOf: repositoryRoot.appendingPathComponent("WGJ/Views/Profile/AppStorageDiagnosticsView.swift"),
             encoding: .utf8
         )
-        let restoreStart = try XCTUnwrap(source.range(of: "private func restoreCloudBackup("))
+        let restoreStart = try XCTUnwrap(source.range(of: "private func restorePreviousCloudBackup("))
         let restoreBody = source[restoreStart.lowerBound...]
 
         XCTAssertFalse(restoreBody.contains("WorkoutHistoryChangeBroadcaster.post()"))

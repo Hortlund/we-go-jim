@@ -55,6 +55,8 @@ final class CloudBackupBannerPresentation {
             showResult(input.status, for: .seconds(3))
         case .checkFailed, .degraded:
             showResult(input.status, for: .seconds(5))
+        case .needsReview:
+            showResult(input.status, for: .seconds(8))
         case .checking, .pending:
             break
         }

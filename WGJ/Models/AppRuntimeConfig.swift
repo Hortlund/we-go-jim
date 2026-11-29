@@ -210,6 +210,7 @@ nonisolated enum UserDataSyncStateKind: Equatable, Sendable {
     case pending
     case checkFailed
     case degraded
+    case needsReview
 }
 
 nonisolated struct UserDataSyncStatusSnapshot: Equatable, Sendable {
@@ -326,6 +327,17 @@ nonisolated struct UserDataSyncStatusSnapshot: Equatable, Sendable {
             latestErrorDescription: description
         )
     }
+
+    static func needsReview(localMutationAt: Date? = nil, backupAt: Date? = nil) -> UserDataSyncStatusSnapshot {
+        UserDataSyncStatusSnapshot(
+            state: .needsReview,
+            title: "Review your iCloud backup",
+            detail: "Your data is saved on this iPhone.",
+            latestLocalMutationAt: localMutationAt,
+            latestSuccessfulExportAt: backupAt,
+            latestErrorDescription: nil
+        )
+    }
 }
 
 nonisolated enum RuntimeCloudAvailabilityRefreshPolicy {
@@ -365,6 +377,7 @@ final class AppRuntimeState {
     var userDataSyncStatus = UserDataSyncStatusSnapshot.localOnly(reason: nil)
     private(set) var cloudBackupUpdatedAt: Date?
     private(set) var cloudBackupContentSummary: UserDataCloudBackupContentSummary?
+    private(set) var needsCloudBackupReview = false
     private(set) var cloudBackupSessionRevision = 0
     @ObservationIgnored private var hasRequestedStartupCloudBackupStatusCheck = false
     var workoutNotificationStyle: WorkoutNotificationStyle = .timeSensitive
@@ -417,6 +430,7 @@ final class AppRuntimeState {
     func updateUserDataSyncStatus(_ snapshot: UserDataSyncStatusSnapshot) {
         userDataSyncStatusRevision += 1
         userDataSyncStatus = snapshot
+        if snapshot.state == .needsReview { needsCloudBackupReview = true }
     }
 
     func beginUserDataSyncStatusCheck(_ snapshot: UserDataSyncStatusSnapshot) -> Int? {
@@ -448,17 +462,20 @@ final class AppRuntimeState {
         return revision
     }
 
-    func finishCloudBackupMetadataCheck(_ metadata: UserDataCloudBackupRemoteMetadata?, matching revision: Int) {
+    func finishCloudBackupMetadataCheck(
+        _ metadata: UserDataCloudBackupRemoteMetadata?, requiresReview: Bool = false, matching revision: Int
+    ) {
         guard userDataSyncStatusRevision == revision, userDataSyncStatus.state == .checking else { return }
         cloudBackupUpdatedAt = metadata?.updatedAt
         cloudBackupContentSummary = metadata?.contentSummary
-        updateUserDataSyncStatus(.statusChecked(at: metadata?.updatedAt))
+        updateUserDataSyncStatus(requiresReview ? .needsReview(backupAt: metadata?.updatedAt) : .statusChecked(at: metadata?.updatedAt))
     }
 
     func recordSuccessfulCloudBackup(_ snapshot: UserDataCloudBackupRemoteSnapshot, sessionRevision: Int? = nil) {
         guard sessionRevision == nil || sessionRevision == cloudBackupSessionRevision else { return }
         cloudBackupUpdatedAt = snapshot.updatedAt
         cloudBackupContentSummary = snapshot.contentSummary
+        needsCloudBackupReview = false
         updateUserDataSyncStatus(.backedUp(at: snapshot.updatedAt))
     }
 
@@ -471,6 +488,7 @@ final class AppRuntimeState {
         cloudBackupSessionRevision += 1
         cloudBackupUpdatedAt = nil
         cloudBackupContentSummary = nil
+        needsCloudBackupReview = false
         updateUserDataSyncStatus(.statusChecked(at: nil))
     }
 
@@ -479,6 +497,7 @@ final class AppRuntimeState {
         hasRequestedStartupCloudBackupStatusCheck = false
         cloudBackupUpdatedAt = nil
         cloudBackupContentSummary = nil
+        needsCloudBackupReview = false
         updateUserDataSyncStatus(.localOnly(reason: nil))
     }
 

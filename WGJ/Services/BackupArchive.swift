@@ -77,7 +77,10 @@ nonisolated enum BackupArchiveError: LocalizedError {
 
 nonisolated protocol IncrementalBackupStoring: UserDataCloudBackupStoring {
     func fetchManifest() async throws -> BackupManifest?
-    func saveArchive(_ manifest: BackupManifest, chunkFiles: [String: URL], expectedGeneration: String?, expectedAccount: String) async throws
+    func saveArchive(
+        _ manifest: BackupManifest, chunkFiles: [String: URL],
+        expectedRemote: UserDataCloudBackupRemoteMetadata?, expectedAccount: String
+    ) async throws
     func removeOrphanedRecords(_ names: Set<String>, retaining: BackupManifest) async throws
 }
 

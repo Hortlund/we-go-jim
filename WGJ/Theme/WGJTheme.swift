@@ -785,6 +785,7 @@ struct WGJTransientBanner: View {
     var style: Style = .floating
     var topInset: CGFloat = 0
     var showsActivity = false
+    var trailingSymbol: String?
 
     var body: some View {
         HStack(spacing: 12) {
@@ -812,6 +813,12 @@ struct WGJTransientBanner: View {
             }
 
             Spacer(minLength: 12)
+            if let trailingSymbol {
+                Image(systemName: trailingSymbol)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(tint)
+                    .accessibilityHidden(true)
+            }
         }
         .padding(.horizontal, style == .topDocked ? 20 : 14)
         .padding(.top, style == .topDocked ? topInset + 12 : 14)

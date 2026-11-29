@@ -184,7 +184,7 @@ struct LoginGateView: View {
                 return userDataSyncStatus.detail
             case .backedUp:
                 return "iCloud backup is available."
-            case .checkFailed, .degraded:
+            case .checkFailed, .degraded, .needsReview:
                 return userDataSyncStatus.detail
             case .localOnly:
                 return "iCloud is available, but this session is currently local-only."

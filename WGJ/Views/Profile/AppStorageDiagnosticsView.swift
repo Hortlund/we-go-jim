@@ -3,19 +3,16 @@ import SwiftData
 import SwiftUI
 
 struct AppStorageDiagnosticsView: View {
-    var showsCloudBackupFirst = false
-
     @Environment(\.modelContext) private var modelContext
     @Environment(\.cloudSyncEnabled) private var cloudSyncEnabled
+    @Environment(\.cloudBackupReviewRequest) private var cloudBackupReviewRequest
 
     @State private var snapshot = AppStorageSnapshot.empty
     @State private var isLoading = false
     @State private var isClearing = false
     @State private var isRestoringCloudBackup = false
     @State private var showingStoreResetConfirmation = false
-    @State private var showingCloudRestoreConfirmation = false
     @State private var showingPreviousRestoreConfirmation = false
-    @State private var showingLocalBackupConfirmation = false
     @State private var alertTitle = ""
     @State private var alertMessage = ""
     @State private var showingAlert = false
@@ -25,9 +22,7 @@ struct AppStorageDiagnosticsView: View {
             VStack(alignment: .leading, spacing: 16) {
                 WGJRootHeader("Storage", subtitle: "Inspect local app data and clear disposable files.")
 
-                if showsCloudBackupFirst {
-                    cloudRestoreCard
-                }
+                cloudRestoreCard
 
                 VStack(alignment: .leading, spacing: 10) {
                     WGJActionHeader("Local Usage", subtitle: "Approximate on-device storage by bucket.") {
@@ -87,9 +82,6 @@ struct AppStorageDiagnosticsView: View {
                 .padding(14)
                 .wgjCardContainer(strong: true)
 
-                if !showsCloudBackupFirst {
-                    cloudRestoreCard
-                }
                 cleanupCard
                 dangerZoneCard
             }
@@ -139,49 +131,28 @@ struct AppStorageDiagnosticsView: View {
         VStack(alignment: .leading, spacing: 10) {
             WGJSectionHeader(
                 "Cloud Backup",
-                subtitle: "Replace this device's data with your latest CloudKit backup."
+                subtitle: "Compare the data on this iPhone with your current iCloud backup."
             )
 
             Button {
-                showingCloudRestoreConfirmation = true
+                cloudBackupReviewRequest?.request()
             } label: {
                 if isRestoringCloudBackup {
                     ProgressView()
                         .frame(maxWidth: .infinity)
                 } else {
-                    Label("Restore Latest Cloud Backup", systemImage: "icloud.and.arrow.down")
+                    Label("Review Backup", systemImage: "icloud")
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .buttonStyle(WGJGhostButtonStyle())
             .disabled(!cloudSyncEnabled || isRestoringCloudBackup || isClearing)
-            .accessibilityIdentifier("storage-restore-latest-cloud-backup-button")
-            .confirmationDialog(
-                "Restore latest CloudKit backup?",
-                isPresented: $showingCloudRestoreConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button("Restore Backup", role: .destructive) {
-                    restoreCloudBackup()
-                }
-                Button("Cancel", role: .cancel) { }
-            } message: {
-                Text("This replaces local WGJ data on this device with the latest CloudKit backup. It does not delete the CloudKit backup.")
-            }
-            Button("Use This Device’s Data") { showingLocalBackupConfirmation = true }
-                .buttonStyle(WGJGhostButtonStyle())
-                .disabled(!cloudSyncEnabled || isRestoringCloudBackup || isClearing)
-                .confirmationDialog("Make this device’s data the current backup?", isPresented: $showingLocalBackupConfirmation, titleVisibility: .visible) {
-                    Button("Back Up This Device", role: .destructive) { replaceCloudBackup() }
-                    Button("Cancel", role: .cancel) { }
-                } message: {
-                    Text("Workouts from other devices will not be merged. The previous complete backup remains available for recovery.")
-                }
+            .accessibilityIdentifier("storage-cloud-backup-review-button")
             Button("Restore Previous Cloud Backup") { showingPreviousRestoreConfirmation = true }
                 .buttonStyle(WGJGhostButtonStyle())
                 .disabled(!cloudSyncEnabled || isRestoringCloudBackup || isClearing)
                 .confirmationDialog("Restore the previous backup?", isPresented: $showingPreviousRestoreConfirmation, titleVisibility: .visible) {
-                    Button("Restore Previous Backup", role: .destructive) { restoreCloudBackup(previousGeneration: true) }
+                    Button("Restore Previous Backup", role: .destructive) { restorePreviousCloudBackup() }
                     Button("Cancel", role: .cancel) { }
                 } message: {
                     Text("This replaces this device’s data with the previous complete backup. The current cloud backup is kept until you save again.")
@@ -282,30 +253,7 @@ struct AppStorageDiagnosticsView: View {
         }
     }
 
-    private func replaceCloudBackup() {
-        guard cloudSyncEnabled, !isRestoringCloudBackup else { return }
-        isRestoringCloudBackup = true
-        let container = modelContext.container
-        Task.detached(priority: .utility) {
-            do {
-                try BackupLocalJournal.markPending(for: container)
-                let result = try await UserDataCloudBackupService(localContainer: container, backupStore: CloudKitUserDataCloudBackupStore())
-                    .exportCurrentBackup(replacingRemote: true)
-                await MainActor.run {
-                    AppRuntimeState.shared.recordSuccessfulCloudBackup(result)
-                    isRestoringCloudBackup = false
-                    showAlert(title: "Backup Complete", message: "This device’s saved data is now the current cloud backup.")
-                }
-            } catch {
-                await MainActor.run {
-                    isRestoringCloudBackup = false
-                    showAlert(title: "Backup Failed", message: error.localizedDescription)
-                }
-            }
-        }
-    }
-
-    private func restoreCloudBackup(previousGeneration: Bool = false) {
+    private func restorePreviousCloudBackup() {
         guard cloudSyncEnabled, !isRestoringCloudBackup else { return }
         isRestoringCloudBackup = true
         let container = modelContext.container
@@ -314,7 +262,7 @@ struct AppStorageDiagnosticsView: View {
                 let restoreResult = try await UserDataCloudBackupService(
                     localContainer: container,
                     backupStore: CloudKitUserDataCloudBackupStore()
-                ).restoreLatestBackup(replacingLocalData: true, previousGeneration: previousGeneration)
+                ).restoreLatestBackup(replacingLocalData: true, previousGeneration: true)
                 let loadedSnapshot = AppStorageDiagnosticsService.snapshot()
 
                 await MainActor.run {

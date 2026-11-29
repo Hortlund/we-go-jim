@@ -56,7 +56,7 @@ struct TermsSafetyView: View {
                     lines: [
                         "Apple Health export is optional. Later edits or deletions in WGJ do not change workouts or calories already saved to Health; manage those records in the Health app.",
                         "Live Activities may show workout details on the Lock Screen. Shared workout, route, milestone, and personal-record images may reveal training details or places you visited.",
-                        "Cloud backup stores snapshots rather than merging devices. Restoring or choosing Use This Device’s Data can replace saved data; review the confirmation before continuing.",
+                        "WGJ keeps iCloud backups as separate copies. Restoring from iCloud replaces the data on this iPhone. Backing up this iPhone can replace the current iCloud backup. Review your options before continuing.",
                     ]
                 )
 
