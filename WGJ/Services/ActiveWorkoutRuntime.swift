@@ -4,6 +4,7 @@ import SwiftData
 nonisolated struct ActiveWorkoutRuntimeSession: Identifiable, Equatable, Codable, Sendable {
     let id: UUID
     var templateID: UUID?
+    var scheduleTurnID: UUID?
     var name: String
     var startedAt: Date
     var notes: String
@@ -15,6 +16,7 @@ nonisolated struct ActiveWorkoutRuntimeSession: Identifiable, Equatable, Codable
     init(
         id: UUID = UUID(),
         templateID: UUID? = nil,
+        scheduleTurnID: UUID? = nil,
         name: String,
         startedAt: Date = .now,
         notes: String = "",
@@ -25,6 +27,7 @@ nonisolated struct ActiveWorkoutRuntimeSession: Identifiable, Equatable, Codable
     ) {
         self.id = id
         self.templateID = templateID
+        self.scheduleTurnID = scheduleTurnID
         self.name = ReviewModerationService.sanitizedForSharing(name, kind: .workoutName)
         self.startedAt = startedAt
         self.notes = notes
@@ -37,6 +40,7 @@ nonisolated struct ActiveWorkoutRuntimeSession: Identifiable, Equatable, Codable
     private enum CodingKeys: String, CodingKey {
         case id
         case templateID
+        case scheduleTurnID
         case name
         case startedAt
         case notes
@@ -50,6 +54,7 @@ nonisolated struct ActiveWorkoutRuntimeSession: Identifiable, Equatable, Codable
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
         templateID = try container.decodeIfPresent(UUID.self, forKey: .templateID)
+        scheduleTurnID = try container.decodeIfPresent(UUID.self, forKey: .scheduleTurnID)
         name = try container.decode(String.self, forKey: .name)
         startedAt = try container.decode(Date.self, forKey: .startedAt)
         notes = try container.decode(String.self, forKey: .notes)

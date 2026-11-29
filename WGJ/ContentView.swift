@@ -101,6 +101,10 @@ struct ContentView: View {
             }
             updateIdleTimerState()
         }
+        .onChange(of: appRuntimeState.cloudRuntimeMode) { _, mode in
+            guard mode == .available else { return }
+            BoundaryCloudBackupScheduler.resumePending(container: modelContext.container, waitingForCloudOnly: true)
+        }
         .onChange(of: activeWorkoutPresentationState.activeSessionID) { oldValue, newValue in
             if oldValue == nil, newValue != nil {
                 return

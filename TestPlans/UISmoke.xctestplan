@@ -50,6 +50,7 @@
         "AdaptiveLayoutUITests/testHistoryMainCardioSummaryOpensDetailWithoutHanging",
         "AdaptiveLayoutUITests/testHistoryDetailRetriesCanceledInitialLoadAfterTabReturn",
         "AdaptiveLayoutUITests/testTemplateLibraryScrollsToOffscreenRowsAndBack",
+        "AdaptiveLayoutUITests/testWorkoutScheduleCreatesSkipsPicksAndAdvancesAfterSaving",
         "DeepLinkAccessibilityUITests",
         "AdaptiveLayoutUITests/testTrainingJourneyIsOnlyAvailableFromProgress",
         "AdaptiveLayoutUITests/testTrainingJourneyCalendarAndMilestoneOpenSavedWorkouts",

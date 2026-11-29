@@ -56,6 +56,7 @@ struct ActiveWorkoutView: View {
     @State private var isCancelArmed = false
     @State private var isEndingSession = false
     @State private var completedSessionID: UUID?
+    @State private var nextScheduledWorkoutName: String?
     @State private var showingSaveTemplateSheet = false
     @State private var pendingCompletionAfterSaveTemplateSheet = false
     @State private var pendingCompletionAfterTemplateReviewSheet = false
@@ -1531,6 +1532,7 @@ struct ActiveWorkoutView: View {
         isCancelArmed = false
         isEndingSession = true
         completedSessionID = result.completedSessionID
+        nextScheduledWorkoutName = result.nextScheduledWorkoutName
         restTimerState.clearRestTimer()
 
         guard !pendingCompletionAfterSaveTemplateSheet else { return }
@@ -2599,7 +2601,10 @@ struct ActiveWorkoutView: View {
         exerciseComponentPickerDraft = nil
         pendingTemplateUpdatePreview = nil
         let completionSessionID = completedSessionID ?? sessionID
-        workoutCompletionPresentationState.queueAfterActiveWorkoutDismiss(sessionID: completionSessionID)
+        workoutCompletionPresentationState.queueAfterActiveWorkoutDismiss(
+            sessionID: completionSessionID,
+            nextScheduledWorkoutName: nextScheduledWorkoutName
+        )
         activeWorkoutPresentationState.clearActiveWorkout(restTimerState: restTimerState)
     }
 
@@ -3267,7 +3272,7 @@ struct ActiveWorkoutView: View {
             let backgroundStore = persistenceBackgroundStore
             return try await backgroundStore.perform("active-workout.finish-presentation") { backgroundContext in
                 try Self.finishSessionPresentation(
-                    completedSessionID: completion.sessionID,
+                    completion: completion,
                     modelContext: backgroundContext
                 )
             }
@@ -3275,12 +3280,12 @@ struct ActiveWorkoutView: View {
     }
 
     nonisolated private static func finishSessionPresentation(
-        completedSessionID: UUID,
+        completion: WorkoutCompletionCommitResult,
         modelContext: ModelContext
     ) throws -> ActiveWorkoutFinishResult {
         return try WGJPerformance.measure("workout-completion.presentation-fetch") {
             let completedSessionRepository = WorkoutSessionRepository(modelContext: modelContext)
-            guard let completedSession = try completedSessionRepository.session(id: completedSessionID) else {
+            guard let completedSession = try completedSessionRepository.session(id: completion.sessionID) else {
                 throw WorkoutSessionRepositoryError.sessionNotFound
             }
             let folderSnapshots: [ActiveWorkoutTemplateFolderSnapshot]
@@ -3300,6 +3305,7 @@ struct ActiveWorkoutView: View {
 
             return ActiveWorkoutFinishResult(
                 completedSessionID: completedSession.id,
+                nextScheduledWorkoutName: completion.nextScheduledWorkoutName,
                 completedSessionName: completedSession.name,
                 completedTemplateID: completedSession.templateID,
                 saveTemplateFolders: folderSnapshots,
@@ -3542,6 +3548,7 @@ private actor ActiveWorkoutDeferredHydrationWorker {
 
 private struct ActiveWorkoutFinishResult: Sendable {
     let completedSessionID: UUID
+    let nextScheduledWorkoutName: String?
     let completedSessionName: String
     let completedTemplateID: UUID?
     let saveTemplateFolders: [ActiveWorkoutTemplateFolderSnapshot]

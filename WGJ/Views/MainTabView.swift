@@ -137,7 +137,10 @@ struct MainTabView: View {
                 item: $workoutCompletionPresentationState.presentedWorkout,
                 onDismiss: { workoutCompletionPresentationState.didDismiss() }
             ) { presentation in
-                WorkoutCompletionSummaryView(sessionID: presentation.sessionID)
+                WorkoutCompletionSummaryView(
+                    sessionID: presentation.sessionID,
+                    nextScheduledWorkoutName: presentation.nextScheduledWorkoutName
+                )
                     .interactiveDismissDisabled()
             }
             .wgjTrackKeyboardVisibility(

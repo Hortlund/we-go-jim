@@ -1,8 +1,24 @@
 import SwiftData
 
 nonisolated enum AppSchema {
-    static func makeFull() -> Schema { Schema(versionedSchema: AppSchemaV3.self) }
+    static func makeFull() -> Schema { Schema(versionedSchema: AppSchemaV4.self) }
 
+    static var models: [any PersistentModel.Type] { AppSchemaV4.models }
+
+    static func makeInMemoryContainer(name: String = "WGJInMemory") throws -> ModelContainer {
+        let schema = makeFull()
+        let configuration = ModelConfiguration(
+            name,
+            schema: schema,
+            isStoredInMemoryOnly: true,
+            cloudKitDatabase: .none
+        )
+        return try ModelContainer(for: schema, migrationPlan: AppSchemaMigrationPlan.self, configurations: [configuration])
+    }
+}
+
+nonisolated enum AppSchemaV3: VersionedSchema {
+    static var versionIdentifier: Schema.Version { .init(3, 0, 0) }
     static var models: [any PersistentModel.Type] {
         [
             ExerciseCatalogItem.self,
@@ -42,17 +58,6 @@ nonisolated enum AppSchema {
             CompletedCardioFact.self,
             HistoryProjectionCheckpoint.self,
         ]
-    }
-
-    static func makeInMemoryContainer(name: String = "WGJInMemory") throws -> ModelContainer {
-        let schema = makeFull()
-        let configuration = ModelConfiguration(
-            name,
-            schema: schema,
-            isStoredInMemoryOnly: true,
-            cloudKitDatabase: .none
-        )
-        return try ModelContainer(for: schema, migrationPlan: AppSchemaMigrationPlan.self, configurations: [configuration])
     }
 }
 
@@ -101,12 +106,18 @@ nonisolated enum AppSchemaV2: VersionedSchema {
     }
 }
 
-nonisolated enum AppSchemaV3: VersionedSchema {
-    static var versionIdentifier: Schema.Version { .init(3, 0, 0) }
-    static var models: [any PersistentModel.Type] { AppSchema.models }
+nonisolated enum AppSchemaV4: VersionedSchema {
+    static var versionIdentifier: Schema.Version { .init(4, 0, 0) }
+    static var models: [any PersistentModel.Type] { AppSchemaV3.models + [WorkoutScheduleRecord.self] }
 }
 
 nonisolated enum AppSchemaMigrationPlan: SchemaMigrationPlan {
-    static var schemas: [any VersionedSchema.Type] { [AppSchemaV1.self, AppSchemaV2.self, AppSchemaV3.self] }
-    static var stages: [MigrationStage] { [.lightweight(fromVersion: AppSchemaV1.self, toVersion: AppSchemaV2.self), .lightweight(fromVersion: AppSchemaV2.self, toVersion: AppSchemaV3.self)] }
+    static var schemas: [any VersionedSchema.Type] { [AppSchemaV1.self, AppSchemaV2.self, AppSchemaV3.self, AppSchemaV4.self] }
+    static var stages: [MigrationStage] {
+        [
+            .lightweight(fromVersion: AppSchemaV1.self, toVersion: AppSchemaV2.self),
+            .lightweight(fromVersion: AppSchemaV2.self, toVersion: AppSchemaV3.self),
+            .lightweight(fromVersion: AppSchemaV3.self, toVersion: AppSchemaV4.self),
+        ]
+    }
 }

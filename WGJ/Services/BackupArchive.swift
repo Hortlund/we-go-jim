@@ -115,6 +115,11 @@ nonisolated enum BackupLocalJournal {
         var account: String?
         var attempt: Int = 0
         var retryAfter: Date = .distantPast
+        var waitsForCloudAvailability: Bool? = nil
+
+        func canExport(in mode: CloudRuntimeMode) -> Bool {
+            waitsForCloudAvailability != true || mode == .available
+        }
     }
 
     struct RestoreRequest: Codable, Sendable {
@@ -212,15 +217,18 @@ nonisolated enum BackupLocalJournal {
         }
     }
 
-    static func markPending(for container: ModelContainer) throws {
+    static func markPending(for container: ModelContainer, waitsForCloudAvailability: Bool? = nil) throws {
         try lock.withLock { memory in
             memory.prepare(container)
             if let directory = directory(for: container) {
                 // Account binding lives in state.json and is checked before export.
                 // Do not decode its growing manifest on the local save path.
-                try write(Pending(), at: directory.appendingPathComponent("pending.json"))
+                try write(Pending(waitsForCloudAvailability: waitsForCloudAvailability), at: directory.appendingPathComponent("pending.json"))
             } else {
-                memory.pending[ObjectIdentifier(container)] = Pending(account: memory.states[ObjectIdentifier(container)]?.account)
+                memory.pending[ObjectIdentifier(container)] = Pending(
+                    account: memory.states[ObjectIdentifier(container)]?.account,
+                    waitsForCloudAvailability: waitsForCloudAvailability
+                )
             }
         }
     }
@@ -233,12 +241,13 @@ nonisolated enum BackupLocalJournal {
         }
     }
 
-    static func finish(_ pending: Pending, for container: ModelContainer, retryAfter: Date? = nil) throws {
+    @discardableResult
+    static func finish(_ pending: Pending, for container: ModelContainer, retryAfter: Date? = nil) throws -> Bool {
         try lock.withLock { memory in
             memory.prepare(container)
             let url = directory(for: container)?.appendingPathComponent("pending.json")
             let current = try url.map { try read(Pending.self, at: $0) } ?? memory.pending[ObjectIdentifier(container)]
-            guard current?.ticket == pending.ticket else { return } // Never acknowledge newer edits.
+            guard current?.ticket == pending.ticket else { return false } // Never acknowledge newer edits.
             var next = pending
             next.attempt += 1
             next.retryAfter = retryAfter ?? .distantPast
@@ -246,6 +255,7 @@ nonisolated enum BackupLocalJournal {
                 if retryAfter != nil { try write(next, at: url) }
                 else if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
             } else { memory.pending[ObjectIdentifier(container)] = retryAfter == nil ? nil : next }
+            return true
         }
     }
 

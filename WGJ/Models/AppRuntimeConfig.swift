@@ -168,7 +168,7 @@ nonisolated enum AppRuntimeConfig {
     static var canUseConfiguredCloudKitContainer: Bool {
         let processInfo = ProcessInfo.processInfo
         return canUseConfiguredCloudKitContainer(
-            isRunningXCTest: processInfo.environment["XCTestConfigurationFilePath"] != nil,
+            isRunningXCTest: isRunningTests,
             launchArguments: processInfo.arguments,
             cloudKitContainerIdentifier: cloudKitContainerIdentifier
         )
@@ -494,17 +494,19 @@ final class AppRuntimeState {
         self.keepsScreenAwake = keepsScreenAwake
     }
 
+    @discardableResult
     func refreshCloudAvailabilityIfNeeded(
         force: Bool = false,
         accountService: (any AccountStatusProviding)? = nil,
         runtimeTimeout: Duration = .seconds(2),
         now: Date = .now
-    ) {
-        guard cloudSyncEnabled else { return }
+    ) -> Task<Void, Never>? {
+        guard cloudSyncEnabled else { return nil }
 
         if force {
             cancelRuntimeCloudAvailabilityRefresh()
         } else {
+            if let runtimeCloudAvailabilityRefreshTask { return runtimeCloudAvailabilityRefreshTask }
             guard RuntimeCloudAvailabilityRefreshPolicy.shouldRefresh(
                 cloudSyncEnabled: cloudSyncEnabled,
                 force: force,
@@ -513,7 +515,7 @@ final class AppRuntimeState {
                 lastRefreshAt: lastRuntimeCloudAvailabilityRefreshAt,
                 now: now
             ) else {
-                return
+                return nil
             }
         }
 
@@ -536,6 +538,7 @@ final class AppRuntimeState {
         }
 
         runtimeCloudAvailabilityRefreshTask = refreshTask
+        return refreshTask
     }
 
     private static func runtimeErrorDescription(for reason: AccountUnavailableReason) -> String {
@@ -657,6 +660,7 @@ extension Notification.Name {
     nonisolated static let wgjDidDeleteAllUserData = Notification.Name("wgj.didDeleteAllUserData")
     nonisolated static let wgjWorkoutHistoryDidChange = Notification.Name("wgj.workoutHistoryDidChange")
     nonisolated static let wgjTemplateLibraryDidChange = Notification.Name("wgj.templateLibraryDidChange")
+    nonisolated static let wgjWorkoutScheduleDidAdvance = Notification.Name("wgj.workoutScheduleDidAdvance")
     nonisolated static let wgjUserDataRestoreDidComplete = Notification.Name("wgj.userDataRestoreDidComplete")
 }
 
@@ -779,6 +783,7 @@ final class AppNotificationRouter {
 
 struct WorkoutCompletionPresentation: Identifiable, Equatable {
     let sessionID: UUID
+    var nextScheduledWorkoutName: String? = nil
 
     var id: UUID { sessionID }
 }
@@ -929,8 +934,8 @@ final class WorkoutCompletionPresentationState {
         presentedWorkout = WorkoutCompletionPresentation(sessionID: sessionID)
     }
 
-    func queueAfterActiveWorkoutDismiss(sessionID: UUID) {
-        queuedWorkout = WorkoutCompletionPresentation(sessionID: sessionID)
+    func queueAfterActiveWorkoutDismiss(sessionID: UUID, nextScheduledWorkoutName: String? = nil) {
+        queuedWorkout = WorkoutCompletionPresentation(sessionID: sessionID, nextScheduledWorkoutName: nextScheduledWorkoutName)
     }
 
     func presentQueuedIfNeeded() {

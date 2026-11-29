@@ -237,6 +237,7 @@ struct WorkoutCompletionSummaryView: View {
     @Environment(WorkoutCompletionPresentationState.self) private var workoutCompletionPresentationState
 
     let sessionID: UUID
+    var nextScheduledWorkoutName: String? = nil
 
     @State private var snapshot: WorkoutCompletionSnapshot?
     @State private var hasTriggeredCelebration = false
@@ -266,6 +267,20 @@ struct WorkoutCompletionSummaryView: View {
                 LazyVStack(alignment: .leading, spacing: 18) {
                     if let snapshot {
                         heroCard(snapshot)
+                        if let nextScheduledWorkoutName {
+                            Label {
+                                Text("Next up: \(nextScheduledWorkoutName)")
+                                    .foregroundStyle(WGJTheme.textPrimary)
+                            } icon: {
+                                Image(systemName: "arrow.trianglehead.clockwise.rotate.90")
+                                    .foregroundStyle(WGJTheme.accentCyan)
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                            .wgjCardContainer()
+                            .accessibilityIdentifier("workout-completion-next-scheduled-workout")
+                        }
                         if let egg = GymEasterEggPolicy.completion(sessionID: snapshot.sessionID,
                             workingSets: snapshot.completedSetCount, hasWeightPR: snapshot.hasWeightPR,
                             isLegDay: snapshot.isLegDay, gymBroMode: gymBroMode) {

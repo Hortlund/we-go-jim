@@ -147,6 +147,7 @@ nonisolated enum BoundaryCloudBackupReason: String, Sendable {
     case workoutEdited
     case profileWidgetsSaved
     case templateSaved
+    case workoutScheduleSaved
     case customExerciseSaved
     case profileSaved
     case settingsSaved
@@ -169,6 +170,8 @@ nonisolated enum BoundaryCloudBackupReason: String, Sendable {
             return "workout delete"
         case .templateSaved:
             return "template save"
+        case .workoutScheduleSaved:
+            return "workout schedule save"
         case .customExerciseSaved:
             return "custom exercise save"
         case .profileSaved:
@@ -186,10 +189,14 @@ nonisolated struct UserDataBackupBoundaryEffects: Sendable {
 }
 
 nonisolated enum BoundaryCloudBackupScheduler {
+    static func recordPendingExport(container: ModelContainer, reason: BoundaryCloudBackupReason) throws {
+        try BackupLocalJournal.markPending(for: container, waitsForCloudAvailability: reason == .workoutScheduleSaved ? true : nil)
+    }
+
     static func exportBestEffort(container: ModelContainer, reason: BoundaryCloudBackupReason) {
         guard AppRuntimeConfig.canUseConfiguredCloudKitContainer else { return }
 
-        do { try BackupLocalJournal.markPending(for: container) }
+        do { try recordPendingExport(container: container, reason: reason) }
         catch {
             reportJournalFailure(error)
             return
@@ -202,7 +209,7 @@ nonisolated enum BoundaryCloudBackupScheduler {
 
     static func exportManually(container: ModelContainer) async {
         guard AppRuntimeConfig.canUseConfiguredCloudKitContainer else { return }
-        do { try BackupLocalJournal.markPending(for: container) }
+        do { try recordPendingExport(container: container, reason: .manual) }
         catch {
             reportJournalFailure(error)
             return
@@ -210,21 +217,44 @@ nonisolated enum BoundaryCloudBackupScheduler {
         let sessionRevision = await AppRuntimeState.shared.cloudBackupSessionRevision
         await BoundaryCloudBackupExportQueue.shared.enqueueAndWait(container: container, sessionRevision: sessionRevision)
     }
-    static func resumePending(container: ModelContainer) {
+    static func resumePending(container: ModelContainer, waitingForCloudOnly: Bool = false) {
         guard AppRuntimeConfig.canUseConfiguredCloudKitContainer else { return }
         do {
             guard let pending = try BackupLocalJournal.pending(for: container),
+                  !waitingForCloudOnly || pending.waitsForCloudAvailability == true,
                   pending.retryAfter != .distantFuture else { return }
             Task.detached(priority: .utility) {
-                let revision = await AppRuntimeState.shared.cloudBackupSessionRevision
-                let delay = max(0, pending.retryAfter.timeIntervalSinceNow)
-                if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
-                guard !Task.isCancelled,
-                      let current = try? BackupLocalJournal.pending(for: container),
-                      current.ticket == pending.ticket, current.retryAfter <= .now else { return }
-                await BoundaryCloudBackupExportQueue.shared.enqueue(container: container, reason: .retry, sessionRevision: revision)
+                await retryPendingExport(container: container, pending: pending, runtimeState: AppRuntimeState.shared)
             }
         } catch { reportJournalFailure(error) }
+    }
+
+    @concurrent
+    static func retryPendingExport(
+        container: ModelContainer,
+        pending: BackupLocalJournal.Pending,
+        runtimeState: AppRuntimeState,
+        accountService: (any AccountStatusProviding)? = nil,
+        queue: BoundaryCloudBackupExportQueue = .shared
+    ) async {
+        let revision = await runtimeState.cloudBackupSessionRevision
+        let delay = max(0, pending.retryAfter.timeIntervalSinceNow)
+        if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+        guard !Task.isCancelled,
+              let current = try? BackupLocalJournal.pending(for: container),
+              current.ticket == pending.ticket, current.retryAfter <= .now else { return }
+
+        let refresh = await MainActor.run { () -> Task<Void, Never>? in
+            guard runtimeState.cloudBackupSessionRevision == revision,
+                  !current.canExport(in: runtimeState.cloudRuntimeMode) else { return nil }
+            return runtimeState.refreshCloudAvailabilityIfNeeded(accountService: accountService)
+        }
+        await refresh?.value
+
+        guard !Task.isCancelled, await runtimeState.cloudBackupSessionRevision == revision,
+              let latest = try? BackupLocalJournal.pending(for: container),
+              latest.ticket == current.ticket, latest.retryAfter <= .now else { return }
+        await queue.enqueue(container: container, reason: .retry, sessionRevision: revision)
     }
 
     static func resumeOperations(container: ModelContainer) {
@@ -356,14 +386,22 @@ actor BoundaryCloudBackupExportQueue {
     }
 
     @concurrent
-    private static func export(container: ModelContainer, reason: BoundaryCloudBackupReason, sessionRevision: Int) async {
-        guard (try? BackupLocalJournal.pending(for: container)) != nil else { return }
-        let canExport = await MainActor.run {
-            guard AppRuntimeState.shared.cloudBackupSessionRevision == sessionRevision else { return false }
-            AppRuntimeState.shared.updateUserDataSyncStatus(.pending())
-            return true
+    static func export(container: ModelContainer, reason: BoundaryCloudBackupReason, sessionRevision: Int) async {
+        guard let pending = try? BackupLocalJournal.pending(for: container),
+              pending.retryAfter <= .now else { return }
+        let mode = await MainActor.run { () -> CloudRuntimeMode? in
+            let state = AppRuntimeState.shared
+            guard state.cloudBackupSessionRevision == sessionRevision else { return nil }
+            if pending.canExport(in: state.cloudRuntimeMode) { state.updateUserDataSyncStatus(.pending()) }
+            return state.cloudRuntimeMode
         }
-        guard canExport else { return }
+        guard let mode else { return }
+        guard pending.canExport(in: mode) else {
+            if (try? scheduleRetry(for: pending, container: container)) != nil {
+                BoundaryCloudBackupScheduler.resumePending(container: container, waitingForCloudOnly: true)
+            }
+            return
+        }
         do {
             let exportedSnapshot = try await UserDataCloudBackupService(
                 localContainer: container,
@@ -373,7 +411,7 @@ actor BoundaryCloudBackupExportQueue {
                 AppRuntimeState.shared.recordSuccessfulCloudBackup(exportedSnapshot, sessionRevision: sessionRevision)
             }
         } catch {
-            if let delay = try? recordFailure(error, container: container) {
+            if let delay = try? recordFailure(error, for: pending, container: container) {
                 Task.detached(priority: .utility) {
                     try? await Task.sleep(for: .seconds(delay))
                     BoundaryCloudBackupScheduler.resumePending(container: container)
@@ -389,18 +427,26 @@ actor BoundaryCloudBackupExportQueue {
     /// A nil delay leaves retries paused until an explicit save or manual backup
     /// creates a fresh pending ticket. Re-reading invalid data cannot repair it.
     nonisolated static func recordFailure(
-        _ error: Error, container: ModelContainer, now: Date = .now
+        _ error: Error, for pending: BackupLocalJournal.Pending, container: ModelContainer, now: Date = .now
     ) throws -> TimeInterval? {
-        guard let pending = try BackupLocalJournal.pending(for: container) else { return nil }
         if error is UserDataCloudBackupSafetyError
             || error is PersistentRestoreRecovery.RecoveryRequired
             || error is UserDataCloudRestoreValidationError {
             try BackupLocalJournal.finish(pending, for: container, retryAfter: .distantFuture)
             return nil
         }
-        let delay = max((error as? CKError)?.retryAfterSeconds ?? 0,
-            min(3600, 30 * pow(2, Double(min(pending.attempt, 7)))))
-        try BackupLocalJournal.finish(pending, for: container, retryAfter: now.addingTimeInterval(delay))
+        return try scheduleRetry(for: pending, container: container, now: now,
+            minimumDelay: (error as? CKError)?.retryAfterSeconds ?? 0)
+    }
+
+    nonisolated static func scheduleRetry(
+        for pending: BackupLocalJournal.Pending,
+        container: ModelContainer,
+        now: Date = .now,
+        minimumDelay: TimeInterval = 0
+    ) throws -> TimeInterval? {
+        let delay = max(minimumDelay, min(3600, 30 * pow(2, Double(min(pending.attempt, 7)))))
+        guard try BackupLocalJournal.finish(pending, for: container, retryAfter: now.addingTimeInterval(delay)) else { return nil }
         return delay
     }
 }
@@ -899,6 +945,7 @@ nonisolated final class UserDataCloudBackupService {
         )
         return try context.fetchCount(FetchDescriptor<UserProfile>()) == 0
             && context.fetchCount(FetchDescriptor<WorkoutTemplate>()) == 0
+            && context.fetchCount(FetchDescriptor<WorkoutScheduleRecord>()) == 0
             && context.fetchCount(FetchDescriptor<WorkoutSession>()) == 0
             && context.fetchCount(customExerciseDescriptor) == 0
     }

@@ -308,6 +308,7 @@ struct WGJApp: App {
             ProfileWidgetConfig.self,
             TemplateFolder.self,
             WorkoutTemplate.self,
+            WorkoutScheduleRecord.self,
             TemplateCardioBlock.self,
             TemplateExercise.self,
             TemplateExerciseComponent.self,

@@ -10,6 +10,7 @@ nonisolated struct UserDataCloudBackupPayload: Codable {
     var profileWidgets: [BackupProfileWidget]
     var customExercises: [BackupCustomExercise]
     var templateFolders: [TemplateFolderBackup]
+    var workoutSchedule: WorkoutSchedule?
     var workoutTemplates: [WorkoutTemplateBackup]
     var templateCardioBlocks: [TemplateCardioBlockBackup]
     var templateExercises: [TemplateExerciseBackup]
@@ -31,6 +32,7 @@ nonisolated struct UserDataCloudBackupPayload: Codable {
         profileWidgets = includeShared ? try context.fetch(FetchDescriptor<ProfileWidgetConfig>()).map(BackupProfileWidget.init) : []
         customExercises = includeShared ? try context.fetch(FetchDescriptor<ExerciseCatalogItem>(predicate: #Predicate { $0.sourceName == "custom" })).map(BackupCustomExercise.init) : []
         templateFolders = includeShared ? try context.fetch(FetchDescriptor<TemplateFolder>()).map(TemplateFolderBackup.init) : []
+        workoutSchedule = includeShared ? try WorkoutScheduleRepository(modelContext: context).schedule() : nil
         if includeTemplates {
             if let templateID {
                 workoutTemplates = try context.fetch(FetchDescriptor<WorkoutTemplate>(predicate: #Predicate { $0.id == templateID })).map(WorkoutTemplateBackup.init)
@@ -111,6 +113,10 @@ nonisolated struct UserDataCloudBackupPayload: Codable {
 
         try validateUniqueIdentifiers()
         try validateRelationships()
+        if let workoutSchedule {
+            do { try workoutSchedule.validate() }
+            catch { throw UserDataCloudRestoreValidationError.invalidWorkoutSchedule(workoutSchedule.id) }
+        }
     }
 
     /// Both legacy blobs and assembled archives must repair known old identities
@@ -348,6 +354,9 @@ nonisolated struct UserDataCloudBackupPayload: Codable {
         try upsertCustomExercises(in: context)
         try upsertTemplateFolders(in: context)
         try upsertWorkoutTemplates(in: context)
+        if let workoutSchedule {
+            try WorkoutScheduleRepository(modelContext: context).stage(workoutSchedule)
+        }
         try upsertTemplateCardioBlocks(in: context)
         try upsertTemplateExercises(in: context)
         try upsertTemplateComponents(in: context)

@@ -2229,6 +2229,86 @@ final class AdaptiveLayoutUITests: XCTestCase {
     }
 
     @MainActor
+    func testWorkoutScheduleCreatesSkipsPicksAndAdvancesAfterSaving() {
+        let app = launchLocalApp(additionalArguments: ["UITEST_SEED_TEMPLATE_REVIEW", "UITEST_SEED_TEMPLATE_LIBRARY"])
+        let home = app.scrollViews["start-workout-scroll-view"]
+        let create = app.buttons["workout-schedule-create"]
+        XCTAssertTrue(home.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.staticTexts["workout-schedule-next-name"].exists)
+        tapDropsetElement(create, in: app)
+
+        let addTemplate = app.buttons["workout-schedule-add-template"]
+        XCTAssertTrue(addTemplate.waitForExistence(timeout: 5))
+        addTemplate.tap()
+        let pull = app.buttons["Library Plan 01"]
+        XCTAssertTrue(pull.waitForExistence(timeout: 5))
+        pull.tap()
+        XCTAssertTrue(addTemplate.waitForExistence(timeout: 5))
+        addTemplate.tap()
+        let findTemplate = app.searchFields["Find a template"].firstMatch
+        XCTAssertTrue(findTemplate.waitForExistence(timeout: 5))
+        findTemplate.tap()
+        findTemplate.typeText("Review Fixture")
+        let push = app.buttons["Review Fixture"]
+        XCTAssertTrue(push.waitForExistence(timeout: 5))
+        push.tap()
+        let saveSchedule = app.buttons["workout-schedule-save"]
+        XCTAssertTrue(saveSchedule.waitForExistence(timeout: 5))
+        saveSchedule.tap()
+
+        let next = app.staticTexts["workout-schedule-next-name"]
+        XCTAssertTrue(next.waitForExistence(timeout: 5))
+        XCTAssertEqual(next.label, "Library Plan 01")
+        let manage = app.buttons["workout-schedule-manage"]
+        tapDropsetElement(manage, in: app)
+        let skip = app.buttons["workout-schedule-skip"]
+        XCTAssertTrue(skip.waitForExistence(timeout: 5))
+        skip.tap()
+        let dayOne = app.buttons["workout-schedule-set-next-1"]
+        XCTAssertTrue(dayOne.waitForExistence(timeout: 5))
+        dayOne.tap()
+        let dayTwo = app.buttons["workout-schedule-set-next-2"]
+        XCTAssertTrue(dayTwo.waitForExistence(timeout: 5))
+        dayTwo.tap()
+        XCTAssertTrue(dayOne.waitForExistence(timeout: 5))
+        app.buttons["workout-schedule-done"].tap()
+        XCTAssertEqual(next.label, "Review Fixture")
+        XCTAssertEqual(app.staticTexts["workout-schedule-next-position"].label, "Day 2 of 2")
+        XCTAssertFalse(app.staticTexts["Cloud backup failed"].exists)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Workout Schedule Next Up"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+
+        tapDropsetElement(app.buttons["workout-schedule-start"], in: app)
+        let previewStart = app.buttons["template-preview-start-button"]
+        XCTAssertTrue(previewStart.waitForExistence(timeout: 5))
+        previewStart.tap()
+        let expand = app.buttons["active-workout-exercise-ui-test-bench-expand-button"]
+        XCTAssertTrue(expand.waitForExistence(timeout: 8))
+        expand.tap()
+        let weight = app.textFields["workout-set-0-weight-field"]
+        tapDropsetElement(weight, in: app)
+        weight.typeText("50")
+        let reps = app.textFields["workout-set-0-reps-field"]
+        tapDropsetElement(reps, in: app)
+        reps.typeText("8")
+        tapDropsetElement(app.buttons["workout-set-0-completion-button"], in: app)
+        app.buttons["active-workout-finish-button"].tap()
+        let finish = app.buttons["Finish and Save"]
+        XCTAssertTrue(finish.waitForExistence(timeout: 5))
+        finish.tap()
+
+        let upcoming = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Next up: Library Plan 01")).firstMatch
+        XCTAssertTrue(upcoming.waitForExistence(timeout: 10), app.debugDescription)
+        app.buttons["View History"].tap()
+        app.buttons["Start Workout"].firstMatch.tap()
+        XCTAssertTrue(next.waitForExistence(timeout: 5))
+        XCTAssertEqual(next.label, "Library Plan 01")
+        XCTAssertEqual(app.staticTexts["workout-schedule-next-position"].label, "Day 1 of 2")
+    }
+
+    @MainActor
     func testTemplateLibraryScrollsToOffscreenRowsAndBack() {
         let app = launchLocalApp(additionalArguments: ["UITEST_SEED_TEMPLATE_LIBRARY"])
         let first = app.buttons["start-workout-template-start-button-library-plan-01"]

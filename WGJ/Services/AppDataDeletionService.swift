@@ -64,6 +64,7 @@ nonisolated final class AppDataDeletionService {
         try deleteAll(TemplateExercise.self)
         try deleteAll(WorkoutTemplate.self)
         try deleteAll(TemplateFolder.self)
+        try deleteAll(WorkoutScheduleRecord.self)
 
         try deleteAll(ActiveWorkoutDraftDropStage.self)
         try deleteAll(ActiveWorkoutDraftSet.self)

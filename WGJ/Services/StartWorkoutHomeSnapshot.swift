@@ -50,6 +50,7 @@ nonisolated struct StartWorkoutHomeSnapshot: Sendable {
     let templates: [StartWorkoutTemplateRowSnapshot]
     let sections: [StartWorkoutTemplateSection]
     let lastCompletedByTemplateID: [UUID: Date]
+    var workoutSchedule: WorkoutSchedule? = nil
 
     static let empty = StartWorkoutHomeSnapshot(
         folders: [],
@@ -88,11 +89,13 @@ nonisolated enum StartWorkoutHomeSnapshotLoader {
         let templateRepository = TemplateRepository(modelContext: modelContext)
         let sessionRepository = WorkoutSessionRepository(modelContext: modelContext)
         let templates = try templateRepository.templates()
-        return StartWorkoutHomeSnapshotBuilder.build(
+        var snapshot = StartWorkoutHomeSnapshotBuilder.build(
             folders: try templateRepository.folders(),
             templates: templates,
             lastCompletedByTemplateID: try sessionRepository.latestCompletedDates(forTemplateIDs: Set(templates.map(\.id)))
         )
+        snapshot.workoutSchedule = try WorkoutScheduleRepository(modelContext: modelContext).schedule()
+        return snapshot
     }
 }
 
@@ -152,7 +155,8 @@ nonisolated enum StartWorkoutHomeSnapshotBuilder {
             folders: snapshot.folders,
             templates: orderedTemplates,
             sections: buildSections(folders: snapshot.folders, templates: orderedTemplates),
-            lastCompletedByTemplateID: snapshot.lastCompletedByTemplateID
+            lastCompletedByTemplateID: snapshot.lastCompletedByTemplateID,
+            workoutSchedule: snapshot.workoutSchedule
         )
     }
 

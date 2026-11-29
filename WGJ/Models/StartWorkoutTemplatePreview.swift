@@ -109,6 +109,7 @@ nonisolated struct StartWorkoutTemplatePreview: Identifiable, Equatable, Sendabl
 
     let id: UUID
     let templateID: UUID
+    let scheduleTurnID: UUID?
     let folderID: UUID
     let name: String
     let notes: String?
@@ -121,10 +122,12 @@ nonisolated struct StartWorkoutTemplatePreview: Identifiable, Equatable, Sendabl
 
     init(
         template: WorkoutTemplate,
-        componentResolutionByExerciseID: [UUID: ExerciseComponentRotationResolution] = [:]
+        componentResolutionByExerciseID: [UUID: ExerciseComponentRotationResolution] = [:],
+        scheduleTurnID: UUID? = nil
     ) {
         id = template.id
         templateID = template.id
+        self.scheduleTurnID = scheduleTurnID
         folderID = template.folderID
         name = template.name
 

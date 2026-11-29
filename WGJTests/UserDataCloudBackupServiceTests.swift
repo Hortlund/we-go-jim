@@ -20,12 +20,13 @@ final class UserDataCloudBackupServiceTests: XCTestCase {
             .missingParent(childEntity: "WorkoutSessionSet", childIdentifier: id.uuidString, parentIdentifier: "missing"),
             .missingCatalogMuscle(exerciseIdentifier: "custom", muscleIdentifier: 999),
             .invalidCompletedWorkoutStatus(id),
-            .invalidSupersetMembership(id)
+            .invalidSupersetMembership(id),
+            .invalidWorkoutSchedule(id)
         ]
         for error in errors {
             try BackupLocalJournal.markPending(for: container)
             let original = try XCTUnwrap(BackupLocalJournal.pending(for: container))
-            XCTAssertNil(try BoundaryCloudBackupExportQueue.recordFailure(error, container: container),
+            XCTAssertNil(try BoundaryCloudBackupExportQueue.recordFailure(error, for: original, container: container),
                 "A deterministic validation failure must not schedule a retry task")
             let paused = try XCTUnwrap(BackupLocalJournal.pending(for: container))
             XCTAssertEqual(paused.ticket, original.ticket)
@@ -47,23 +48,127 @@ final class UserDataCloudBackupServiceTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_000)
         try BackupLocalJournal.markPending(for: container)
         for expected in [30.0, 60.0, 120.0, 240.0, 480.0, 960.0, 1920.0, 3600.0, 3600.0] {
+            let pending = try XCTUnwrap(BackupLocalJournal.pending(for: container))
             XCTAssertEqual(try BoundaryCloudBackupExportQueue.recordFailure(
-                CKError(.networkFailure), container: container, now: now), expected)
+                CKError(.networkFailure), for: pending, container: container, now: now), expected)
             XCTAssertEqual(try BackupLocalJournal.pending(for: container)?.retryAfter, now.addingTimeInterval(expected))
         }
+        let pending = try XCTUnwrap(BackupLocalJournal.pending(for: container))
         let throttled = CKError(.requestRateLimited, userInfo: [CKErrorRetryAfterKey: 7_200.0])
-        XCTAssertEqual(try BoundaryCloudBackupExportQueue.recordFailure(throttled, container: container, now: now), 7_200)
+        XCTAssertEqual(try BoundaryCloudBackupExportQueue.recordFailure(throttled, for: pending, container: container, now: now), 7_200)
         XCTAssertEqual(try BackupLocalJournal.pending(for: container)?.retryAfter, now.addingTimeInterval(7_200))
+    }
+
+    func testQueuedScheduleSavesHonorTheCurrentTicketsRetryDeadline() async throws {
+        let container = try makeInMemoryContainer()
+        let state = AppRuntimeState.shared
+        let previousMode = state.cloudRuntimeMode
+        let previousCloudSyncEnabled = state.cloudSyncEnabled
+        let previousError = state.cloudSyncErrorDescription
+        state.updateCloudState(runtimeMode: .checking, isEnabled: true, errorDescription: nil)
+        defer {
+            state.updateCloudState(runtimeMode: previousMode, isEnabled: previousCloudSyncEnabled, errorDescription: previousError)
+            if let pending = try? BackupLocalJournal.pending(for: container) {
+                _ = try? BackupLocalJournal.finish(pending, for: container)
+            }
+        }
+
+        let revision = state.cloudBackupSessionRevision
+        let probe = BackupExportProbe()
+        let queue = BoundaryCloudBackupExportQueue { container, reason, sessionRevision in
+            await BoundaryCloudBackupExportQueue.export(container: container, reason: reason, sessionRevision: sessionRevision)
+            await probe.export(reason)
+        }
+
+        try BoundaryCloudBackupScheduler.recordPendingExport(container: container, reason: .workoutScheduleSaved)
+        await queue.enqueue(container: container, reason: .workoutScheduleSaved, sessionRevision: revision)
+        await probe.waitForStarts(1)
+        let deferred = try XCTUnwrap(BackupLocalJournal.pending(for: container))
+        XCTAssertEqual(deferred.attempt, 1)
+        XCTAssertGreaterThan(deferred.retryAfter, .now)
+
+        await queue.enqueue(container: container, reason: .workoutScheduleSaved, sessionRevision: revision)
+        await probe.release()
+        await probe.waitForStarts(2)
+        XCTAssertEqual(try BackupLocalJournal.pending(for: container), deferred)
+        await probe.release()
+    }
+
+    func testDeferredScheduleBackupRechecksAvailabilityAndExportsWithoutForegroundEvent() async throws {
+        let container = try makeInMemoryContainer()
+        let context = ModelContext(container)
+        let template = WorkoutTemplate(folderID: TemplateRepository.unfiledFolderID, name: "Push")
+        context.insert(template)
+        try context.saveWithRecoveryProtection()
+        let schedule = try WorkoutScheduleRepository(modelContext: context, boundaryEffects: .init { container, reason in
+            do { try BoundaryCloudBackupScheduler.recordPendingExport(container: container, reason: reason) }
+            catch { XCTFail("Could not record backup ticket: \(error)") }
+        }).save(id: nil, name: "Push", steps: [.init(templateID: template.id)], startingStepID: nil)
+
+        let original = try XCTUnwrap(BackupLocalJournal.pending(for: container))
+        let state = AppRuntimeState.makeTestingInstance()
+        state.updateCloudState(runtimeMode: .degraded("iCloud temporarily unavailable"), isEnabled: true, errorDescription: nil)
+        XCTAssertFalse(original.canExport(in: state.cloudRuntimeMode))
+        let lastAttempt = Date.now.addingTimeInterval(-31)
+        XCTAssertEqual(try BoundaryCloudBackupExportQueue.scheduleRetry(for: original, container: container, now: lastAttempt), 30)
+        let deferred = try XCTUnwrap(BackupLocalJournal.pending(for: container))
+        XCTAssertEqual(deferred.ticket, original.ticket)
+        XCTAssertEqual(deferred.retryAfter, lastAttempt.addingTimeInterval(30))
+
+        let store = CapturingBackupStore()
+        let finished = expectation(description: "Schedule uploaded after availability recheck")
+        let queue = BoundaryCloudBackupExportQueue { container, reason, _ in
+            guard reason == .retry, await state.cloudRuntimeMode == .available else {
+                XCTFail("Queued a schedule export before iCloud recovered")
+                finished.fulfill()
+                return
+            }
+            do {
+                _ = try await UserDataCloudBackupService(localContainer: container, backupStore: store).exportCurrentBackup()
+            } catch {
+                XCTFail("Schedule backup failed: \(error)")
+            }
+            finished.fulfill()
+        }
+
+        await BoundaryCloudBackupScheduler.retryPendingExport(
+            container: container, pending: deferred, runtimeState: state,
+            accountService: ReconnectedCloudAccount(), queue: queue
+        )
+        await fulfillment(of: [finished], timeout: 5)
+        let record = try await store.fetchBackup()
+        let payload = try UserDataCloudBackupPayload.decodeForRestore(XCTUnwrap(record).payloadData)
+        XCTAssertEqual(payload.workoutSchedule, schedule)
+        XCTAssertNil(try BackupLocalJournal.pending(for: container))
     }
 
     func testExportSafetyFailuresStayPausedAndMissingTicketsDoNotRetry() throws {
         let container = try makeInMemoryContainer()
-        XCTAssertNil(try BoundaryCloudBackupExportQueue.recordFailure(CKError(.networkFailure), container: container))
+        try BackupLocalJournal.markPending(for: container)
+        let finished = try XCTUnwrap(BackupLocalJournal.pending(for: container))
+        try BackupLocalJournal.finish(finished, for: container)
+        XCTAssertNil(try BoundaryCloudBackupExportQueue.recordFailure(CKError(.networkFailure), for: finished, container: container))
         let errors: [Error] = [UserDataCloudBackupSafetyError.remoteChanged, PersistentRestoreRecovery.RecoveryRequired()]
         for error in errors {
             try BackupLocalJournal.markPending(for: container)
-            XCTAssertNil(try BoundaryCloudBackupExportQueue.recordFailure(error, container: container))
+            let pending = try XCTUnwrap(BackupLocalJournal.pending(for: container))
+            XCTAssertNil(try BoundaryCloudBackupExportQueue.recordFailure(error, for: pending, container: container))
             XCTAssertEqual(try BackupLocalJournal.pending(for: container)?.retryAfter, .distantFuture)
+        }
+    }
+
+    func testOlderExportFailuresDoNotDelayOrPauseANewerScheduleSave() throws {
+        let container = try makeInMemoryContainer()
+        try BackupLocalJournal.markPending(for: container)
+        let started = try XCTUnwrap(BackupLocalJournal.pending(for: container))
+        try BoundaryCloudBackupScheduler.recordPendingExport(container: container, reason: .workoutScheduleSaved)
+        let newest = try XCTUnwrap(BackupLocalJournal.pending(for: container))
+        XCTAssertNotEqual(started.ticket, newest.ticket)
+
+        let errors: [Error] = [CKError(.networkFailure), UserDataCloudBackupSafetyError.remoteChanged]
+        for error in errors {
+            XCTAssertNil(try BoundaryCloudBackupExportQueue.recordFailure(error, for: started, container: container))
+            XCTAssertEqual(try BackupLocalJournal.pending(for: container), newest)
         }
     }
 
@@ -432,6 +537,35 @@ final class UserDataCloudBackupServiceTests: XCTestCase {
             try ModelContext(local).fetch(FetchDescriptor<UserProfile>()).map(\.displayName),
             ["Original"]
         )
+    }
+
+    func testInvalidWorkoutScheduleClearsRestoreRequestWithoutReplacingLocalData() async throws {
+        let local = try makeInMemoryContainer()
+        let context = ModelContext(local)
+        context.insert(UserProfile(displayName: "Original"))
+        try context.saveWithRecoveryProtection()
+
+        let invalidSchedule = WorkoutSchedule(
+            id: UUID(), name: "Push / Pull", steps: [.init(templateID: UUID())], nextStepID: UUID(), turnID: UUID()
+        )
+        var payload = try UserDataCloudBackupPayload(context: context)
+        payload.workoutSchedule = invalidSchedule
+        let backupStore = CapturingBackupStore()
+        await backupStore.replaceRecord(.init(updatedAt: .now, payloadData: try JSONEncoder().encode(payload)))
+        let service = UserDataCloudBackupService(localContainer: local, backupStore: backupStore)
+
+        do {
+            _ = try await service.restoreLatestBackup(replacingLocalData: true)
+            XCTFail("Expected invalid schedule validation to fail")
+        } catch let error as UserDataCloudRestoreValidationError {
+            XCTAssertEqual(error, .invalidWorkoutSchedule(invalidSchedule.id))
+        }
+        XCTAssertNil(try BackupLocalJournal.restoreRequest(for: local))
+        let resumed = try await service.resumePendingRestore()
+        XCTAssertNil(resumed)
+        let payloadReads = await backupStore.payloadReadCount()
+        XCTAssertEqual(payloadReads, 1)
+        XCTAssertEqual(try ModelContext(local).fetch(FetchDescriptor<UserProfile>()).map(\.displayName), ["Original"])
     }
 
     func testRestoreValidationRejectsOrphanedWorkoutSet() async throws {
@@ -3012,6 +3146,10 @@ final class UserDataCloudBackupServiceTests: XCTestCase {
     private func makeInMemoryContainer() throws -> ModelContainer {
         try AppSchema.makeInMemoryContainer(name: "UserDataCloudBackupServiceTests")
     }
+}
+
+private nonisolated struct ReconnectedCloudAccount: AccountStatusProviding {
+    func fetchAccountStatus() async -> AccountStatus { .available }
 }
 
 private actor CapturingBackupStore: UserDataCloudBackupStoring {
