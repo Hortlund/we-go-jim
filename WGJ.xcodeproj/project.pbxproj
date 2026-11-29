@@ -841,7 +841,7 @@
 			repositoryURL = "https://github.com/melihcolpan/MuscleMap";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 1.6.4;
+				minimumVersion = 1.9.0;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */

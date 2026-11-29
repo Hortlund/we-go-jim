@@ -75,16 +75,8 @@ struct ProfileWeeklyMuscleHeatmapWidget: View {
     }
 
     private func configuredBody(side: BodySide) -> BodyView {
-        snapshot.entries.reduce(
-            BodyView(gender: .male, side: side, style: .wgjProfileHeatmap).showSubGroups()
-        ) { body, entry in
-            guard let muscle = entry.region.muscleMapMuscle else { return body }
-            return body.highlight(
-                muscle,
-                color: WGJTheme.accentBlue,
-                opacity: 0.22 + (0.68 * entry.intensity)
-            )
-        }
+        BodyView(gender: .male, side: side, style: .wgjProfileHeatmap)
+            .highlightHeatmap(snapshot.entries)
     }
 }
 
@@ -100,11 +92,5 @@ private extension BodyViewStyle {
             headColor: WGJTheme.cardElevated.opacity(0.92),
             hairColor: WGJTheme.textSecondary.opacity(0.38)
         )
-    }
-}
-
-private extension ExerciseBodyMapRegion {
-    var muscleMapMuscle: Muscle? {
-        Muscle(rawValue: rawValue)
     }
 }

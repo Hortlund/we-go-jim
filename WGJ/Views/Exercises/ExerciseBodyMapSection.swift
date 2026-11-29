@@ -6,19 +6,14 @@ struct ExerciseBodyMapSection: View {
     let secondaryMuscleIDs: Set<Int>
     var showsTitle = true
 
-    private var highlightSpec: ExerciseBodyMapHighlightSpec {
-        ExerciseBodyMapRegionMapper.highlightSpec(
+    private var highlightOpacities: [ExerciseBodyMapRegion: Double] {
+        let spec = ExerciseBodyMapRegionMapper.highlightSpec(
             primaryMuscleIDs: primaryMuscleIDs,
             secondaryMuscleIDs: secondaryMuscleIDs
         )
-    }
-
-    private var primaryMuscles: [Muscle] {
-        highlightSpec.primaryRegions.compactMap(\.muscleMapMuscle).sortedByDisplayOrder
-    }
-
-    private var secondaryMuscles: [Muscle] {
-        highlightSpec.secondaryRegions.compactMap(\.muscleMapMuscle).sortedByDisplayOrder
+        let primary = spec.primaryRegions.map { ($0, 0.88) }
+        let secondary = spec.secondaryRegions.map { ($0, 0.28) }
+        return Dictionary(uniqueKeysWithValues: primary + secondary)
     }
 
     var body: some View {
@@ -63,12 +58,9 @@ struct ExerciseBodyMapSection: View {
 
     private func configuredBody(side: BodySide) -> BodyView {
         BodyView(gender: .male, side: side, style: .wgjExerciseDetail)
-            .highlight(secondaryMuscles, color: WGJTheme.accentBlue, opacity: 0.28)
-            .highlight(primaryMuscles, color: WGJTheme.accentBlue, opacity: 0.88)
-            .showSubGroups()
+            .highlightCatalogRegions(highlightOpacities)
     }
 }
-
 private extension BodyViewStyle {
     static var wgjExerciseDetail: BodyViewStyle {
         BodyViewStyle(
@@ -81,21 +73,5 @@ private extension BodyViewStyle {
             headColor: WGJTheme.cardElevated.opacity(0.95),
             hairColor: WGJTheme.textSecondary.opacity(0.45)
         )
-    }
-}
-
-private extension ExerciseBodyMapRegion {
-    var muscleMapMuscle: Muscle? {
-        Muscle(rawValue: rawValue)
-    }
-}
-
-private extension Array where Element == Muscle {
-    var sortedByDisplayOrder: [Muscle] {
-        sorted { lhs, rhs in
-            let lhsIndex = Muscle.allCases.firstIndex(of: lhs) ?? .max
-            let rhsIndex = Muscle.allCases.firstIndex(of: rhs) ?? .max
-            return lhsIndex < rhsIndex
-        }
     }
 }
