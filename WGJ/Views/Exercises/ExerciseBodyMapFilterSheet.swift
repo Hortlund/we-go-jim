@@ -19,12 +19,7 @@ struct ExerciseBodyMapFilterSheet: View {
     }
 
     private var selectedMuscles: Set<Muscle> {
-        guard let selectedMuscleID else { return [] }
-        let spec = ExerciseBodyMapRegionMapper.highlightSpec(
-            primaryMuscleIDs: [selectedMuscleID],
-            secondaryMuscleIDs: []
-        )
-        return Set(spec.primaryRegions.compactMap(\.muscleMapMuscleForFilter))
+        ExerciseBodyMapRegionMapper.selectedMuscles(for: selectedMuscleID)
     }
 
     var body: some View {
@@ -134,6 +129,9 @@ struct ExerciseBodyMapFilterSheet: View {
                                 .stroke(WGJTheme.outline.opacity(0.35), lineWidth: 1)
                         }
                 }
+                .accessibilityRepresentation {
+                    accessibleFilters(side: side, label: label)
+                }
                 .accessibilityIdentifier("exercises-muscle-map-filter-\(label.lowercased())")
 
             Text(label)
@@ -142,10 +140,22 @@ struct ExerciseBodyMapFilterSheet: View {
         }
     }
 
+    private func accessibleFilters(side: BodySide, label: String) -> some View {
+        VStack {
+            ForEach(ExerciseBodyMapRegionMapper.accessibleFilters(on: side, availableMuscles: availableMuscles)) { muscle in
+                Button(muscle.name) { onSelect(muscle.id) }
+                    .accessibilityAddTraits(selectedMuscleID == muscle.id ? .isSelected : [])
+                    .accessibilityIdentifier("exercises-muscle-map-\(label.lowercased())-filter-\(muscle.id)")
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(label) muscle map")
+    }
+
     private func select(_ muscle: Muscle) {
         guard let muscleID = ExerciseBodyMapRegionMapper.catalogMuscleID(
-                muscleMapRawValue: muscle.rawValue,
-                parentMuscleMapRawValue: muscle.parentGroup?.rawValue,
+                for: muscle,
+                selectedMuscles: selectedMuscles,
                 availableMuscles: availableMuscles
               )
         else {
@@ -167,11 +177,5 @@ private extension BodyViewStyle {
             headColor: WGJTheme.cardElevated.opacity(0.95),
             hairColor: WGJTheme.textSecondary.opacity(0.45)
         )
-    }
-}
-
-private extension ExerciseBodyMapRegion {
-    var muscleMapMuscleForFilter: Muscle? {
-        Muscle(rawValue: rawValue)
     }
 }

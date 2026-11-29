@@ -4,6 +4,34 @@ import XCTest
 
 @MainActor
 final class WorkoutPreviousPerformanceLookupTests: XCTestCase {
+    func testInFlightBatchAcceptsEditedSetsAndRejectsChangedExercises() {
+        let bench = ActiveWorkoutRuntimeExercise(templateExerciseID: UUID(), catalogExerciseUUID: "bench",
+            exerciseNameSnapshot: "Bench", categorySnapshot: "Strength", muscleSummarySnapshot: "Chest",
+            setDrafts: [.init()])
+        let row = ActiveWorkoutRuntimeExercise(catalogExerciseUUID: "row",
+            exerciseNameSnapshot: "Row", categorySnapshot: "Strength", muscleSummarySnapshot: "Back",
+            sortOrder: 1)
+        var session = ActiveWorkoutRuntimeSession(templateID: UUID(), name: "Workout", exercises: [bench, row])
+        let batch = ActiveWorkoutPreviousPerformanceBatch(session: session, requests: session.exercises.map {
+            .init(id: $0.id, catalogExerciseUUID: $0.catalogExerciseUUID,
+                  templateExerciseID: $0.templateExerciseID, drafts: $0.setDrafts)
+        })
+        let resolutions: [UUID: WorkoutPreviousPerformanceResolution] = [
+            bench.id: .resolved([0: .init(reps: 8, weight: 50, unit: .kg)]),
+            row.id: .resolved([0: .init(reps: 8, weight: 30, unit: .kg)])
+        ]
+        session.exercises[0].setDrafts.insert(.init(isWarmup: true), at: 0)
+        session.exercises[0].restSeconds = 60
+        session.exercises[1].catalogExerciseUUID = "pull-up"
+        XCTAssertEqual(batch.matchingResolutions(resolutions, in: session), [bench.id: resolutions[bench.id]!])
+
+        session.exercises[0].templateExerciseID = UUID()
+        XCTAssertTrue(batch.matchingResolutions(resolutions, in: session).isEmpty)
+        session.exercises[0] = bench
+        session.templateID = UUID()
+        XCTAssertTrue(batch.matchingResolutions(resolutions, in: session).isEmpty)
+    }
+
     func testBatchedRepeatedSlotsKeepTheirOwnHistoryAndOrdinalGaps() throws {
         let context = try context()
         let template = UUID(), firstSlot = UUID(), secondSlot = UUID()

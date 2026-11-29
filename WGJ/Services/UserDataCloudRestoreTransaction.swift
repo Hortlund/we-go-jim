@@ -8,6 +8,7 @@ nonisolated enum UserDataCloudRestoreValidationError: LocalizedError, Equatable,
     case missingCatalogMuscle(exerciseIdentifier: String, muscleIdentifier: Int)
     case invalidCompletedWorkoutStatus(UUID)
     case invalidSupersetMembership(UUID)
+    case invalidWorkoutSchedule(UUID)
 
     var errorDescription: String? {
         let detail: String
@@ -24,6 +25,8 @@ nonisolated enum UserDataCloudRestoreValidationError: LocalizedError, Equatable,
             detail = "The backup contains a workout that is not completed.\nWorkout ID: \(identifier.uuidString)"
         case .invalidSupersetMembership(let identifier):
             detail = "An exercise in the backup has an invalid superset relationship.\nExercise ID: \(identifier.uuidString)"
+        case .invalidWorkoutSchedule(let identifier):
+            detail = "The backup contains an invalid workout schedule.\nSchedule ID: \(identifier.uuidString)"
         }
         return "\(detail)\n\nYour existing data has not been replaced."
     }

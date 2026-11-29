@@ -1,316 +1,287 @@
 import SwiftUI
 
 struct ProfileCoachAnalysisSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.scenePhase) private var scenePhase
+
     let presentation: ProfileCoachPresentation
     let followUpSummaries: [CoachFollowUpKind: CoachNarrativeSummary]
     let loadingKinds: Set<CoachFollowUpKind>
+    let refreshRecap: (WeeklyCoachInsightSnapshot) async throws -> CoachNarrativeSummary
     let runFollowUp: (CoachFollowUpKind) -> Void
 
+    @State private var selectedFollowUp: CoachFollowUpKind?
+    @State private var loadedRecap: (revisionKey: String, summary: CoachNarrativeSummary)?
+
+    private var snapshot: WeeklyCoachInsightSnapshot { presentation.snapshot }
+
+    private var recapSummary: CoachNarrativeSummary {
+        if let loadedRecap, loadedRecap.revisionKey == snapshot.revisionKey { return loadedRecap.summary }
+        return presentation.measuredRecap
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                header
-                recapBanner
-                contextGrid
-                signalSection(
-                    title: "Rising Lifts",
-                    subtitle: "The strongest upward signals this week.",
-                    signals: presentation.snapshot.topRisingSignals,
-                    emptyMessage: "Nothing is clearly accelerating yet. Keep stacking consistent sessions.",
-                    tint: WGJTheme.success
-                )
-                signalSection(
-                    title: "Watchlist",
-                    subtitle: "Lifts worth keeping an eye on next week.",
-                    signals: presentation.snapshot.topWatchSignals,
-                    emptyMessage: "No flat or fading lift stands out right now.",
-                    tint: WGJTheme.accentGold
-                )
-                followUpsSection
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 24) {
+                    periodHeader
+                    metrics
+                    recap
+                    if snapshot.fallbackSummary.isEmpty {
+                        exerciseBreakdown
+                        if !snapshot.followUpKinds.isEmpty {
+                            followUps
+                        }
+                    }
+                }
+                .frame(maxWidth: 620, alignment: .leading)
+                .padding(16)
+                .frame(maxWidth: .infinity)
             }
-            .padding(16)
+            .accessibilityIdentifier("profile-coach-analysis-sheet")
+            .navigationTitle("Coach Brief")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .accessibilityIdentifier("profile-coach-analysis-done")
+                }
+            }
+            .wgjScreenBackground()
+            .wgjNavigationChrome()
+            .onChange(of: snapshot.revisionKey) { selectedFollowUp = nil }
         }
-        .wgjScreenBackground()
-        .accessibilityIdentifier("profile-coach-analysis-sheet")
+        .task(id: scenePhase == .active ? snapshot.revisionKey : nil) {
+            guard scenePhase == .active else { return }
+            let snapshot = snapshot
+            guard let summary = try? await refreshRecap(snapshot), !Task.isCancelled else { return }
+            loadedRecap = (snapshot.revisionKey, summary)
+        }
     }
 
-    private var header: some View {
+    private var periodHeader: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Coach Brief")
-                .font(.title2.weight(.bold))
+            Label(presentation.periodDates, systemImage: "calendar")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(WGJTheme.accentCyan)
+
+            Text("Last 7 days")
+                .font(.largeTitle.bold())
                 .foregroundStyle(WGJTheme.textPrimary)
+                .accessibilityAddTraits(.isHeader)
 
-            Text(presentation.baselineSubtitle)
-                .font(.subheadline)
-                .foregroundStyle(WGJTheme.textSecondary)
+            if let dates = presentation.baselineDates {
+                Text("Baseline · \(dates)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(WGJTheme.textPrimary)
+                Text(snapshot.baselineWeekCount == 1
+                     ? String(localized: "1 earlier seven-day period with workouts")
+                     : String(localized: "\(snapshot.baselineWeekCount) earlier seven-day periods with workouts"))
+                    .font(.subheadline)
+                    .foregroundStyle(WGJTheme.textSecondary)
+            }
+        }
+        .accessibilityIdentifier("profile-coach-period")
+    }
+
+    private var metrics: some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: 10))
+        return layout {
+            metric("Strength workouts", value: snapshot.completedWorkoutCount.formatted(),
+                   detail: snapshot.baselineAverageWorkoutCount.map { average in
+                       let count = average.formatted(.number.precision(.fractionLength(0...1)))
+                       return String(localized: "\(count) on average")
+                   } ?? String(localized: "With logged strength sets"), icon: "checkmark.circle")
+            if let volume = snapshot.totalVolumeDelta {
+                metric("Lifting volume", value: formattedDelta(volume),
+                       detail: String(localized: "Compared with your baseline"), icon: "chart.bar")
+            }
         }
     }
 
-    private var recapBanner: some View {
-        TrainingGuidanceBannerView(
-            title: presentation.recap.headline,
-            message: presentation.recap.body,
-            tone: presentation.recapTone
-        )
-    }
+    private var recap: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Training recap", systemImage: "sparkles")
+                .font(.headline)
+                .foregroundStyle(WGJTheme.accentCyan)
+                .accessibilityAddTraits(.isHeader)
 
-    private var contextGrid: some View {
-        LazyVGrid(
-            columns: [
-                GridItem(.flexible(), spacing: 10),
-                GridItem(.flexible(), spacing: 10),
-            ],
-            spacing: 10
-        ) {
-            ProfileCoachContextTile(
-                title: "Workouts",
-                value: "\(presentation.snapshot.completedWorkoutCount)",
-                detail: "logged this week",
-                tint: WGJTheme.accentBlue
-            )
-            ProfileCoachContextTile(
-                title: "Volume",
-                value: formattedDelta(presentation.snapshot.totalVolumeDelta),
-                detail: "vs baseline",
-                tint: deltaTint(for: presentation.snapshot.totalVolumeDelta)
-            )
-            ProfileCoachContextTile(
-                title: "Consistency",
-                value: signedCount(presentation.snapshot.consistencyDelta),
-                detail: "sessions vs baseline",
-                tint: deltaTint(for: Double(presentation.snapshot.consistencyDelta))
-            )
-            ProfileCoachContextTile(
-                title: "Baseline",
-                value: "\(presentation.snapshot.baselineWeekCount)",
-                detail: "weeks compared",
-                tint: WGJTheme.accentCyan
-            )
+            let summary = recapSummary
+            if summary.availabilityMode == .generated {
+                Text(summary.headline)
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(WGJTheme.textPrimary)
+            }
+
+            Text(summary.body)
+                .font(.body)
+                .foregroundStyle(WGJTheme.textPrimary)
+                .lineSpacing(4)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .wgjCardContainer()
     }
 
-    private func signalSection(
-        title: String,
-        subtitle: String,
-        signals: [WeeklyCoachSignal],
-        emptyMessage: String,
-        tint: Color
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            WGJSectionHeader(title, subtitle: subtitle)
+    private var exerciseBreakdown: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Exercise breakdown")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(WGJTheme.textPrimary)
+                .accessibilityAddTraits(.isHeader)
 
-            if signals.isEmpty {
-                Text(emptyMessage)
+            if snapshot.topRisingSignals.isEmpty && snapshot.topWatchSignals.isEmpty {
+                Text("There were no changes to show for exercises logged in both periods.")
                     .font(.subheadline)
                     .foregroundStyle(WGJTheme.textSecondary)
             } else {
+                Text("Average work per session, using weight × reps for weighted lifts and reps for bodyweight lifts.")
+                    .font(.subheadline)
+                    .foregroundStyle(WGJTheme.textSecondary)
+
+                signalGroup("More work", icon: "arrow.up", signals: snapshot.topRisingSignals, tint: WGJTheme.success)
+                signalGroup("Less work", icon: "arrow.down", signals: snapshot.topWatchSignals, tint: WGJTheme.accentCyan)
+            }
+        }
+        .accessibilityIdentifier("profile-coach-exercise-breakdown")
+    }
+
+    @ViewBuilder
+    private func signalGroup(_ title: LocalizedStringKey, icon: String, signals: [WeeklyCoachSignal], tint: Color) -> some View {
+        if !signals.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Label(title, systemImage: icon)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(tint)
+                    .accessibilityAddTraits(.isHeader)
+
                 ForEach(signals) { signal in
-                    ProfileCoachSignalRow(signal: signal, tint: tint)
-                }
-            }
-        }
-        .padding(14)
-        .wgjCardContainer()
-    }
-
-    private var followUpsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            WGJSectionHeader("Ask Coach", subtitle: "Short follow-ups grounded in your saved sessions.")
-
-            ForEach(presentation.snapshot.followUpKinds, id: \.self) { kind in
-                VStack(alignment: .leading, spacing: 8) {
-                    Button {
-                        runFollowUp(kind)
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: kind.systemImage)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(followUpTint(for: kind))
-
-                            Text(kind.buttonTitle)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(WGJTheme.textPrimary)
-
+                    Divider().accessibilityHidden(true)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            Text(signal.exerciseName)
+                                .fixedSize(horizontal: true, vertical: false)
                             Spacer(minLength: 0)
-
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(WGJTheme.textSecondary)
+                            signalValue(signal, tint: tint)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: WGJRadius.control, style: .continuous)
-                                .fill(followUpTint(for: kind).opacity(0.08))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: WGJRadius.control, style: .continuous)
-                                        .stroke(followUpTint(for: kind).opacity(0.18), lineWidth: 1)
-                                )
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("profile-coach-follow-up-\(kind.rawValue)")
-
-                    if loadingKinds.contains(kind) {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text("Analyzing your recent sessions…")
-                                .font(.caption)
-                                .foregroundStyle(WGJTheme.textSecondary)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(signal.exerciseName)
+                            signalValue(signal, tint: tint)
                         }
-                    } else if let summary = followUpSummaries[kind] {
-                        TrainingGuidanceBannerView(
-                            title: summary.headline,
-                            message: summary.body,
-                            tone: followUpTone(for: kind, availabilityMode: summary.availabilityMode),
-                            compact: true
-                        )
                     }
+                    .font(.subheadline)
+                    .foregroundStyle(WGJTheme.textPrimary)
+                    .accessibilityElement(children: .combine)
                 }
             }
-        }
-        .padding(14)
-        .wgjCardContainer()
-    }
-
-    private func formattedDelta(_ value: Double) -> String {
-        let prefix = value > 0 ? "+" : ""
-        return "\(prefix)\(WGJFormatters.oneDecimalString(value))%"
-    }
-
-    private func signedCount(_ value: Int) -> String {
-        if value > 0 {
-            return "+\(value)"
-        }
-        return "\(value)"
-    }
-
-    private func deltaTint(for value: Double) -> Color {
-        if value > 0 {
-            return WGJTheme.success
-        }
-        if value < 0 {
-            return WGJTheme.accentGold
-        }
-        return WGJTheme.accentCyan
-    }
-
-    private func followUpTint(for kind: CoachFollowUpKind) -> Color {
-        switch kind {
-        case .whatImproved:
-            return WGJTheme.success
-        case .whyFlat:
-            return WGJTheme.accentGold
-        case .whatChanged:
-            return WGJTheme.accentCyan
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .wgjCardContainer()
         }
     }
 
-    private func followUpTone(
-        for kind: CoachFollowUpKind,
-        availabilityMode: CoachNarrativeAvailabilityMode
-    ) -> TrainingGuidanceTone {
-        if availabilityMode == .fallback {
-            return .caution
-        }
+    private var followUps: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Ask Coach")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(WGJTheme.textPrimary)
+                .accessibilityAddTraits(.isHeader)
 
-        switch kind {
-        case .whatImproved:
-            return .success
-        case .whyFlat:
-            return .caution
-        case .whatChanged:
-            return .accent
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(snapshot.followUpKinds, id: \.self) { kind in
+                    if kind != snapshot.followUpKinds.first { Divider() }
+                    followUp(kind)
+                }
+            }
+            .padding(.horizontal, 14)
+            .wgjCardContainer()
         }
     }
-}
 
-private struct ProfileCoachContextTile: View {
-    let title: String
-    let value: String
-    let detail: String
-    let tint: Color
+    private func followUp(_ kind: CoachFollowUpKind) -> some View {
+        let isExpanded = selectedFollowUp == kind
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                selectedFollowUp = isExpanded ? nil : kind
+                if !isExpanded { runFollowUp(kind) }
+            } label: {
+                HStack(spacing: 10) {
+                    Text(kind.buttonTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(WGJTheme.textPrimary)
+                    Spacer(minLength: 0)
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(WGJTheme.textSecondary)
+                        .accessibilityHidden(true)
+                }
+                .padding(.vertical, 12)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(isExpanded ? String(localized: "Expanded") : String(localized: "Collapsed"))
+            .accessibilityIdentifier("profile-coach-follow-up-\(kind.rawValue)")
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.caption.weight(.semibold))
+            if isExpanded {
+                Group {
+                    if loadingKinds.contains(kind) {
+                        ProgressView("Reviewing your workouts…")
+                    } else if let summary = followUpSummaries[kind] {
+                        Text(summary.body)
+                            .accessibilityIdentifier("profile-coach-follow-up-answer")
+                    } else {
+                        Button("Try again") { runFollowUp(kind) }
+                    }
+                }
+                .font(.subheadline)
                 .foregroundStyle(WGJTheme.textSecondary)
+                .padding(.bottom, 14)
+            }
+        }
+    }
 
+    private func metric(_ title: LocalizedStringKey, value: String, detail: String, icon: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(title, systemImage: icon)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(WGJTheme.accentCyan)
             Text(value)
-                .font(.title3.weight(.bold))
-                .foregroundStyle(tint)
-
+                .font(.title2.bold().monospacedDigit())
+                .foregroundStyle(WGJTheme.textPrimary)
             Text(detail)
                 .font(.caption)
                 .foregroundStyle(WGJTheme.textSecondary)
         }
-        .padding(12)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .wgjCardContainer(cornerRadius: WGJRadius.control)
-    }
-}
-
-private struct ProfileCoachSignalRow: View {
-    let signal: WeeklyCoachSignal
-    let tint: Color
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text(signal.exerciseName)
-                    .font(.headline)
-                    .foregroundStyle(WGJTheme.textPrimary)
-
-                Spacer(minLength: 0)
-
-                Text(deltaTitle)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(tint)
-            }
-
-            Text(signal.summary)
-                .font(.caption)
-                .foregroundStyle(WGJTheme.textSecondary)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: WGJRadius.control, style: .continuous)
-                .fill(tint.opacity(0.08))
-                .overlay(
-                    RoundedRectangle(cornerRadius: WGJRadius.control, style: .continuous)
-                        .stroke(tint.opacity(0.16), lineWidth: 1)
-                )
-        )
+        .wgjCardContainer()
+        .accessibilityElement(children: .combine)
     }
 
-    private var deltaTitle: String {
-        let prefix = signal.deltaPercentage > 0 ? "+" : ""
-        return "\(prefix)\(WGJFormatters.oneDecimalString(signal.deltaPercentage))%"
+    private func signalValue(_ signal: WeeklyCoachSignal, tint: Color) -> some View {
+        Text(formattedDelta(signal.deltaPercentage))
+            .fontWeight(.semibold)
+            .monospacedDigit()
+            .foregroundStyle(tint)
+    }
+
+    private func formattedDelta(_ value: Double) -> String {
+        (value / 100).formatted(.percent.precision(.fractionLength(0...1)).sign(strategy: .always(includingZero: false)))
     }
 }
 
 private extension CoachFollowUpKind {
-    var buttonTitle: String {
+    var buttonTitle: LocalizedStringKey {
         switch self {
-        case .whatImproved:
-            return "What improved this week?"
-        case .whyFlat:
-            return "Why is a lift flat?"
-        case .whatChanged:
-            return "What changed from last week?"
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-        case .whatImproved:
-            return "arrow.up.circle.fill"
-        case .whyFlat:
-            return "gauge.with.dots.needle.33percent"
-        case .whatChanged:
-            return "arrow.left.arrow.right.circle.fill"
+        case .whatImproved: return "Where did I do more?"
+        case .whyFlat: return "Where did I do less?"
+        case .whatChanged: return "How does it compare?"
         }
     }
 }

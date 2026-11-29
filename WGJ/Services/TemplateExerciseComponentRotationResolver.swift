@@ -121,8 +121,14 @@ nonisolated final class TemplateExerciseComponentRotationResolver {
         selectedCatalogExerciseUUID: String? = nil,
         excludingSessionID: UUID?
     ) throws -> ExerciseComponentRotationResolution? {
-        guard !components.isEmpty else {
-            return nil
+        guard let first = components.first else { return nil }
+        if components.count == 1 {
+            return ExerciseComponentRotationResolution(
+                availableComponents: components,
+                selectedComponent: first,
+                suggestedComponent: first,
+                lastPerformedComponent: nil
+            )
         }
 
         let suggestedComponent: ExerciseComponentSnapshot
@@ -137,7 +143,7 @@ nonisolated final class TemplateExerciseComponentRotationResolver {
             suggestedComponent = components[(lastIndex + 1) % components.count]
         } else {
             lastPerformedComponent = nil
-            suggestedComponent = components[0]
+            suggestedComponent = first
         }
 
         let selectedComponent = selectedCatalogExerciseUUID

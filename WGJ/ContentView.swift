@@ -29,7 +29,6 @@ struct ContentView: View {
     @State private var enteredMainNoncriticalWorkTask: Task<Void, Never>?
     @State private var isPerformingDeferredMaintenance = false
     @State private var startupCloudBackupStatusCheckTask: Task<Void, Never>?
-    @State private var coachWarmupTask: Task<Void, Never>?
     @State private var isPreparingMainPhase = false
     @State private var hasInstalledUITestPendingTemplate = false
     @State private var hasScheduledInitialDeferredMaintenance = false
@@ -91,9 +90,6 @@ struct ContentView: View {
             } else {
                 resetResumeCriticalMaintenanceCycle()
             }
-            if newPhase == .background {
-                coachWarmupTask?.cancel()
-            }
             updateIdleTimerState()
         }
         .onChange(of: appPhase) { _, newPhase in
@@ -104,6 +100,10 @@ struct ContentView: View {
                 resetResumeCriticalMaintenanceCycle()
             }
             updateIdleTimerState()
+        }
+        .onChange(of: appRuntimeState.cloudRuntimeMode) { _, mode in
+            guard mode == .available else { return }
+            BoundaryCloudBackupScheduler.resumePending(container: modelContext.container, waitingForCloudOnly: true)
         }
         .onChange(of: activeWorkoutPresentationState.activeSessionID) { oldValue, newValue in
             if oldValue == nil, newValue != nil {
@@ -133,7 +133,6 @@ struct ContentView: View {
             updateIdleTimerState()
         }
         .onDisappear {
-            coachWarmupTask?.cancel()
             workoutIdleTimerController.reset()
         }
         .onReceive(NotificationCenter.default.publisher(for: .wgjProfileIdentityDidChange).receive(on: RunLoop.main)) { _ in
@@ -663,11 +662,7 @@ struct ContentView: View {
             return
         }
 
-        let forceWarmup = trigger == .activeWorkoutEnded
-        let didScheduleProfileWarmup = scheduleProfileWarmupIfNeeded(force: forceWarmup)
-        if trigger != .sceneActivated, forceWarmup || didScheduleProfileWarmup {
-            scheduleCoachWarmupIfNeeded()
-        }
+        scheduleProfileWarmupIfNeeded(force: trigger == .activeWorkoutEnded)
     }
 
     @MainActor
@@ -733,9 +728,8 @@ struct ContentView: View {
 #endif
     }
 
-    @discardableResult
-    private func scheduleProfileWarmupIfNeeded(force: Bool) -> Bool {
-        guard let runID = appWarmupState.beginProfileWarmup(force: force) else { return false }
+    private func scheduleProfileWarmupIfNeeded(force: Bool) {
+        guard let runID = appWarmupState.beginProfileWarmup(force: force) else { return }
 
         let backgroundStore = rootBackgroundStore
         Task {
@@ -759,35 +753,6 @@ struct ContentView: View {
                 )
             }
         }
-        return true
-    }
-
-    private func scheduleCoachWarmupIfNeeded() {
-        guard scenePhase == .active, coachWarmupTask == nil else { return }
-        let backgroundStore = rootBackgroundStore
-        coachWarmupTask = Task {
-            defer { coachWarmupTask = nil }
-            let snapshot = try? await backgroundStore.performRead(
-                "profile.coach.warmup.snapshot"
-            ) { backgroundContext in
-                try Self.coachWarmupSnapshot(modelContext: backgroundContext)
-            }
-            guard let snapshot, !Task.isCancelled, scenePhase == .active else { return }
-            let service = await backgroundStore.narrativeService()
-            _ = try? await service.refreshRecapIfNeeded(for: snapshot)
-        }
-    }
-
-    nonisolated private static func coachWarmupSnapshot(
-        modelContext: ModelContext
-    ) throws -> WeeklyCoachInsightSnapshot? {
-        let widgetRepository = ProfileWidgetRepository(modelContext: modelContext)
-        let enabledWidgets = try widgetRepository.enabledConfigurationSnapshots()
-        guard enabledWidgets.contains(where: { $0.kind == .coachBrief }) else {
-            return nil
-        }
-
-        return try WeeklyCoachInsightService(modelContext: modelContext).weeklyInsightSnapshot()
     }
 
     private func prepareLocalProfileIdentityIfNeeded() async {

@@ -18,6 +18,37 @@ nonisolated struct HistorySnapshotReloadRequest: Equatable, Sendable {
     fileprivate let requiresActiveTab: Bool
 }
 
+nonisolated private struct HistoryCalendarLoadKey: Equatable, Sendable {
+    let month: Date
+    let revision: UInt64
+    let calendar: Calendar
+}
+
+nonisolated struct HistoryCalendarSelection {
+    private(set) var calendar = Calendar.current
+    var displayedMonth = Date.now
+    var selectedDay: Date?
+
+    mutating func showMonth(containing date: Date) {
+        displayedMonth = calendar.dateInterval(of: .month, for: date)?.start ?? date
+    }
+
+    mutating func updateCalendar(_ updated: Calendar) -> Bool {
+        guard calendar != updated else { return false }
+        let previous = calendar
+        func rebased(_ date: Date) -> Date {
+            guard previous.identifier == updated.identifier else { return date }
+            let day = previous.dateComponents([.era, .year, .month, .day], from: date)
+            return updated.date(from: day) ?? date
+        }
+
+        calendar = updated
+        showMonth(containing: rebased(displayedMonth))
+        selectedDay = selectedDay.map { updated.startOfDay(for: rebased($0)) }
+        return true
+    }
+}
+
 nonisolated struct HistorySnapshotRefreshState: Equatable, Sendable {
     private(set) var needsExplicitRefresh = true
     private var generation = 0
@@ -78,17 +109,16 @@ struct HistoryOverviewView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.appBackgroundStore) private var appBackgroundStore
     @Environment(\.isTabActive) private var isTabActive
+    @Environment(\.scenePhase) private var scenePhase
 
-    @State private var selectedDayFilter: Date?
+    @State private var calendarSelection = HistoryCalendarSelection()
     @State private var showingWorkoutCalendar = false
     @State private var showingArchivedWorkouts = false
-    @State private var displayedCalendarMonth = Calendar.current.date(
-        from: Calendar.current.dateComponents([.year, .month], from: Date())
-    ) ?? Date()
     @State private var controller = HistoryOverviewController()
     @State private var hasLoadedSnapshot = false
     @State private var snapshotRefreshState = HistorySnapshotRefreshState()
     @State private var pageLoadGeneration = AsyncLoadGenerationTracker()
+    @State private var calendarLoadGeneration = AsyncLoadGenerationTracker()
     @State private var lastLoadedContentUpdatedAt: Date?
     @State private var lastRefreshAt: Date?
     @State private var isLoadingMoreHistory = false
@@ -97,6 +127,9 @@ struct HistoryOverviewView: View {
     @State private var sharePreviewItem: WorkoutSharePreviewItem?
     @State private var errorMessage = ""
     @State private var showingError = false
+
+    private var historyCalendar: Calendar { calendarSelection.calendar }
+    private var selectedDayFilter: Date? { calendarSelection.selectedDay }
 
     private var historyBackgroundStore: AppBackgroundStore {
         appBackgroundStore ?? AppBackgroundStore(container: modelContext.container)
@@ -123,7 +156,7 @@ struct HistoryOverviewView: View {
                     selectedDayFilterCard(selectedDayFilter)
                 }
 
-                if controller.snapshot.sections.isEmpty {
+                if controller.sections.isEmpty {
                     WGJEmptyStateCard(
                         title: selectedDayFilter == nil ? "No completed workouts yet" : "No workouts on this day",
                         message: selectedDayFilter == nil
@@ -133,7 +166,7 @@ struct HistoryOverviewView: View {
                     )
                 }
 
-                ForEach(controller.snapshot.sections) { section in
+                ForEach(controller.sections) { section in
                     LazyVStack(alignment: .leading, spacing: 10) {
                         WGJCompactSectionHeader(section.title)
 
@@ -180,20 +213,15 @@ struct HistoryOverviewView: View {
         ) { _ in
             handleWorkoutHistoryDidChange()
         }
-        .onChange(of: selectedDayFilter) { _, newDayFilter in
-            Task {
-                await reloadSnapshotIfNeeded(force: true)
-            }
-            if let newDayFilter {
-                displayedCalendarMonth = startOfMonth(for: newDayFilter)
-                Task {
-                    await loadCalendarMonthIfNeeded(newDayFilter)
-                }
-            }
+        .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange).receive(on: RunLoop.main)) { _ in
+            refreshHistoryCalendarIfNeeded()
         }
-        .onChange(of: displayedCalendarMonth) { _, newMonth in
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { refreshHistoryCalendarIfNeeded() }
+        }
+        .onChange(of: selectedDayFilter) {
             Task {
-                await loadCalendarMonthIfNeeded(newMonth)
+                await reloadSnapshotIfNeeded(force: true, requiresActiveTab: true)
             }
         }
         .alert("History Error", isPresented: $showingError) {
@@ -204,16 +232,21 @@ struct HistoryOverviewView: View {
     }
 
     private var workoutCalendarSheet: some View {
-        NavigationStack {
+        let key = HistoryCalendarLoadKey(month: calendarSelection.displayedMonth, revision: controller.calendarRevision, calendar: historyCalendar)
+        return NavigationStack {
             HistoryWorkoutCalendarSheet(
-                displayedMonth: $displayedCalendarMonth,
-                selectedDay: $selectedDayFilter,
-                workoutCountsByDay: controller.calendarWorkoutCountsByDay,
+                displayedMonth: $calendarSelection.displayedMonth,
+                selectedDay: $calendarSelection.selectedDay,
+                workoutCountsByDay: controller.calendar == historyCalendar ? controller.calendarWorkoutCountsByDay : [:],
                 isLoadingMonth: isLoadingCalendarMonth,
+                calendar: historyCalendar,
                 onClose: { showingWorkoutCalendar = false }
             )
         }
         .presentationDetents([.large])
+        .task(id: key) {
+            await loadCalendarMonthIfNeeded(key)
+        }
     }
 
     private var historyLoadMoreSentinel: some View {
@@ -223,14 +256,15 @@ struct HistoryOverviewView: View {
                 ProgressView()
                     .controlSize(.small)
             } else {
-                Text("Loading more history")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(WGJTheme.textSecondary)
+                Button("Load more workouts") {
+                    Task { await loadMoreHistoryIfNeeded() }
+                }
+                .buttonStyle(WGJGhostButtonStyle())
             }
             Spacer()
         }
         .padding(.vertical, 12)
-        .task {
+        .task(id: isTabActive ? controller.snapshotRevision : nil) {
             await loadMoreHistoryIfNeeded()
         }
         .accessibilityIdentifier("history-load-more-sentinel")
@@ -248,22 +282,20 @@ struct HistoryOverviewView: View {
 
     private func openWorkoutCalendar() {
         let referenceDate = selectedDayFilter
-            ?? controller.completedSessions.first.map(\.displayDate)
+            ?? controller.newestWorkoutDate
             ?? Date()
-        displayedCalendarMonth = startOfMonth(for: referenceDate)
+        calendarSelection.showMonth(containing: referenceDate)
         showingWorkoutCalendar = true
-        Task {
-            await loadCalendarMonthIfNeeded(referenceDate)
-        }
     }
 
     private func selectedDayFilterCard(_ day: Date) -> some View {
-        let dayStart = startOfDay(for: day)
-        let workoutCount = controller.calendarWorkoutCountsByDay[dayStart, default: controller.snapshot.workoutCountsByDay[dayStart, default: 0]]
+        let dayStart = historyCalendar.startOfDay(for: day)
+        let workoutCount = controller.calendar == historyCalendar
+            ? controller.calendarWorkoutCountsByDay[dayStart, default: 0] : 0
 
         return HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(day.formatted(date: .complete, time: .omitted))
+                Text(day.formatted(Date.FormatStyle(date: .complete, calendar: historyCalendar, timeZone: historyCalendar.timeZone)))
                     .font(.headline.weight(.semibold))
                     .foregroundStyle(WGJTheme.textPrimary)
 
@@ -275,7 +307,7 @@ struct HistoryOverviewView: View {
             Spacer()
 
             Button("Show All") {
-                selectedDayFilter = nil
+                calendarSelection.selectedDay = nil
             }
             .buttonStyle(WGJGhostButtonStyle())
         }
@@ -283,14 +315,9 @@ struct HistoryOverviewView: View {
         .wgjCardContainer()
     }
 
-    private func startOfMonth(for date: Date) -> Date {
-        let calendar = Calendar.current
-        let components = calendar.dateComponents([.year, .month], from: date)
-        return calendar.date(from: components) ?? date
-    }
-
-    private func startOfDay(for date: Date) -> Date {
-        Calendar.current.startOfDay(for: date)
+    private func refreshHistoryCalendarIfNeeded() {
+        guard calendarSelection.updateCalendar(.current) else { return }
+        handleWorkoutHistoryDidChange()
     }
 
     private func archiveSession(_ id: UUID) {
@@ -414,15 +441,17 @@ struct HistoryOverviewView: View {
         do {
             let loaded: HistoryOverviewLoadedSnapshot
             let dayFilter = selectedDayFilter
+            let calendar = historyCalendar
             let backgroundStore = historyBackgroundStore
             loaded = try await backgroundStore.performRead("history-overview.snapshot.reload") { backgroundContext in
                 try HistoryOverviewSnapshotLoader.load(
                     modelContext: backgroundContext,
                     selectedDayFilter: dayFilter,
-                    pageSize: Self.historyPageSize
+                    pageSize: Self.historyPageSize,
+                    calendar: calendar
                 )
             }
-            guard snapshotRefreshState.finishReload(
+            guard calendar == historyCalendar, snapshotRefreshState.finishReload(
                 reloadRequest,
                 isTabActive: isTabActive
             ) else { return }
@@ -444,17 +473,22 @@ struct HistoryOverviewView: View {
 
     @MainActor
     private func loadMoreHistoryIfNeeded() async {
-        guard selectedDayFilter == nil,
-              HistoryPaginationRequestPolicy.shouldLoadMore(
+        guard !Task.isCancelled, isTabActive, selectedDayFilter == nil else { return }
+        guard controller.calendar == historyCalendar else {
+            await reloadSnapshotIfNeeded(force: false, requiresActiveTab: true)
+            return
+        }
+        guard HistoryPaginationRequestPolicy.shouldLoadMore(
                 isLoading: isLoadingMoreHistory,
                 hasMore: controller.hasMorePages
-              )
+              ),
+              let pageCursor = controller.pageCursor
         else {
             return
         }
 
-        guard let pageCursor = controller.pageCursor else { return }
         let loadGeneration = pageLoadGeneration.next()
+        let calendar = historyCalendar
         isLoadingMoreHistory = true
         defer {
             if pageLoadGeneration.isCurrent(loadGeneration) {
@@ -464,48 +498,56 @@ struct HistoryOverviewView: View {
 
         do {
             let backgroundStore = historyBackgroundStore
-            let existingSessions = controller.completedSessions
             let baseSnapshotRevision = controller.snapshotRevision
             let loaded = try await backgroundStore.performRead("history-overview.snapshot.load-more") { backgroundContext in
                 try HistoryOverviewSnapshotLoader.loadPage(
                     modelContext: backgroundContext,
                     after: pageCursor,
                     pageSize: Self.historyPageSize,
-                    existingSessions: existingSessions
+                    calendar: calendar
                 )
             }
-            guard pageLoadGeneration.isCurrent(loadGeneration) else { return }
-            guard selectedDayFilter == nil else { return }
+            guard !Task.isCancelled, isTabActive, selectedDayFilter == nil, calendar == historyCalendar,
+                  pageLoadGeneration.isCurrent(loadGeneration) else { return }
             controller.applyAppendedPage(loaded, basedOn: baseSnapshotRevision)
         } catch is CancellationError {
             return
         } catch {
-            guard pageLoadGeneration.isCurrent(loadGeneration) else { return }
+            guard !Task.isCancelled, isTabActive, calendar == historyCalendar,
+                  pageLoadGeneration.isCurrent(loadGeneration) else { return }
             errorMessage = String(describing: error)
             showingError = true
         }
     }
 
     @MainActor
-    private func loadCalendarMonthIfNeeded(_ month: Date) async {
-        let monthStart = startOfMonth(for: month)
-        guard !controller.hasCalendarCounts(for: monthStart) else { return }
-
-        isLoadingCalendarMonth = true
-        defer { isLoadingCalendarMonth = false }
+    private func loadCalendarMonthIfNeeded(_ request: HistoryCalendarLoadKey) async {
+        guard !Task.isCancelled, controller.calendarRevision == request.revision,
+              controller.calendar == request.calendar, historyCalendar == request.calendar else { return }
+        let generation = calendarLoadGeneration.next()
+        isLoadingCalendarMonth = !controller.hasCalendarCounts(for: request.month)
+        guard isLoadingCalendarMonth else { return }
+        defer {
+            if calendarLoadGeneration.isCurrent(generation) { isLoadingCalendarMonth = false }
+        }
 
         do {
             let backgroundStore = historyBackgroundStore
             let counts = try await backgroundStore.performRead("history.calendar-month-counts") { backgroundContext in
                 try HistoryOverviewSnapshotLoader.loadWorkoutCountsByDay(
                     modelContext: backgroundContext,
-                    month: monthStart
+                    month: request.month,
+                    calendar: request.calendar
                 )
             }
-            controller.mergeCalendarWorkoutCounts(counts, month: monthStart)
+            guard !Task.isCancelled, calendarLoadGeneration.isCurrent(generation),
+                  controller.calendarRevision == request.revision, historyCalendar == request.calendar else { return }
+            controller.mergeCalendarWorkoutCounts(counts, month: request.month)
         } catch is CancellationError {
             return
         } catch {
+            guard !Task.isCancelled, calendarLoadGeneration.isCurrent(generation),
+                  controller.calendarRevision == request.revision, historyCalendar == request.calendar else { return }
             errorMessage = String(describing: error)
             showingError = true
         }
@@ -520,10 +562,10 @@ struct HistoryOverviewView: View {
     }
 }
 
-struct HistoryMonthSection: Identifiable, Equatable, Sendable {
-    let id: String
+nonisolated struct HistoryMonthSection: Identifiable, Equatable, Sendable {
+    let id: Date
     let title: String
-    let cards: [HistorySessionCardData]
+    var cards: [HistorySessionCardData]
 }
 
 nonisolated struct HistorySessionCardData: Identifiable, Equatable, Sendable {
@@ -560,41 +602,6 @@ nonisolated struct HistoryOverviewSessionSnapshot: Identifiable, Equatable, Send
     }
 }
 
-nonisolated struct HistoryOverviewSnapshot: Sendable {
-    let workoutCountsByDay: [Date: Int]
-    let sections: [HistoryMonthSection]
-
-    static let empty = HistoryOverviewSnapshot(
-        workoutCountsByDay: [:],
-        sections: []
-    )
-}
-
-nonisolated struct HistoryOverviewPreparedSnapshots: Sendable {
-    let allSnapshot: HistoryOverviewSnapshot
-    let sectionsByDayStart: [Date: [HistoryMonthSection]]
-
-    static let empty = HistoryOverviewPreparedSnapshots(
-        allSnapshot: .empty,
-        sectionsByDayStart: [:]
-    )
-
-    func snapshot(
-        for selectedDayFilter: Date?,
-        calendar: Calendar = .current
-    ) -> HistoryOverviewSnapshot {
-        guard let selectedDayFilter else {
-            return allSnapshot
-        }
-
-        let dayStart = calendar.startOfDay(for: selectedDayFilter)
-        return HistoryOverviewSnapshot(
-            workoutCountsByDay: allSnapshot.workoutCountsByDay,
-            sections: sectionsByDayStart[dayStart, default: []]
-        )
-    }
-}
-
 @MainActor
 @Observable
 final class HistoryOverviewController {
@@ -603,41 +610,43 @@ final class HistoryOverviewController {
     nonisolated deinit { }
 
     private(set) var snapshotRevision: UInt64 = 0
-    var completedSessions: [HistoryOverviewSessionSnapshot] = []
-    var snapshot = HistoryOverviewSnapshot.empty
-    var calendarWorkoutCountsByDay: [Date: Int] = [:]
-    var hasMorePages = false
-    private var preparedSnapshots = HistoryOverviewPreparedSnapshots.empty
+    private(set) var calendarRevision: UInt64 = 0
+    private(set) var calendar: Calendar?
+    private(set) var sections: [HistoryMonthSection] = []
+    private(set) var newestWorkoutDate: Date?
+    private(set) var pageCursor: WorkoutSessionPageCursor?
+    private(set) var calendarWorkoutCountsByDay: [Date: Int] = [:]
+    @ObservationIgnored private var loadedSessionIDs: Set<UUID> = []
     private var loadedCalendarMonths: Set<Date> = []
 
-    var pageCursor: WorkoutSessionPageCursor? {
-        completedSessions.last.map {
-            WorkoutSessionPageCursor(completedAt: $0.displayDate, sessionID: $0.id)
-        }
-    }
+    var hasMorePages: Bool { pageCursor != nil }
 
     func apply(_ loaded: HistoryOverviewLoadedSnapshot) {
         snapshotRevision &+= 1
-        completedSessions = loaded.completedSessions
-        preparedSnapshots = loaded.preparedSnapshots
-        snapshot = preparedSnapshots.snapshot(for: loaded.selectedDayFilter)
+        calendarRevision &+= 1
+        calendar = loaded.page.calendar
+        sections = loaded.page.sections
+        newestWorkoutDate = loaded.page.newestWorkoutDate
+        pageCursor = loaded.page.nextCursor
+        loadedSessionIDs = Set(sections.flatMap { $0.cards.map(\.sessionID) })
         calendarWorkoutCountsByDay = loaded.calendarWorkoutCountsByDay
-        loadedCalendarMonths = loaded.loadedCalendarMonths
-        hasMorePages = loaded.hasMorePages
+        loadedCalendarMonths = [loaded.calendarMonth]
     }
 
     @discardableResult
-    func applyAppendedPage(_ loaded: HistoryOverviewLoadedSnapshot, basedOn revision: UInt64) -> Bool {
-        // A reload may have published while this page was being prepared.
-        // Only replace the exact snapshot used as the page's starting point.
-        guard snapshotRevision == revision else { return false }
+    func applyAppendedPage(_ page: HistoryOverviewPage, basedOn revision: UInt64) -> Bool {
+        guard snapshotRevision == revision, page.calendar == calendar else { return false }
         snapshotRevision &+= 1
-        completedSessions = loaded.completedSessions
-        preparedSnapshots = loaded.preparedSnapshots
-        snapshot = preparedSnapshots.snapshot(for: nil)
-        calendarWorkoutCountsByDay.merge(loaded.calendarWorkoutCountsByDay) { current, _ in current }
-        loadedCalendarMonths.formUnion(loaded.loadedCalendarMonths)
-        hasMorePages = loaded.hasMorePages
+        pageCursor = page.nextCursor
+        for var section in page.sections {
+            section.cards = section.cards.filter { loadedSessionIDs.insert($0.sessionID).inserted }
+            guard !section.cards.isEmpty else { continue }
+            if sections.last?.id == section.id {
+                sections[sections.count - 1].cards.append(contentsOf: section.cards)
+            } else {
+                sections.append(section)
+            }
+        }
         return true
     }
 
@@ -652,23 +661,24 @@ final class HistoryOverviewController {
 }
 
 nonisolated struct HistoryOverviewLoadedSnapshot: Sendable {
-    let completedSessions: [HistoryOverviewSessionSnapshot]
-    let preparedSnapshots: HistoryOverviewPreparedSnapshots
-    let selectedDayFilter: Date?
+    let page: HistoryOverviewPage
     let calendarWorkoutCountsByDay: [Date: Int]
-    let loadedCalendarMonths: Set<Date>
-    let hasMorePages: Bool
+    let calendarMonth: Date
+}
 
-    var snapshot: HistoryOverviewSnapshot {
-        preparedSnapshots.snapshot(for: selectedDayFilter)
-    }
+nonisolated struct HistoryOverviewPage: Sendable {
+    let sections: [HistoryMonthSection]
+    let newestWorkoutDate: Date?
+    let nextCursor: WorkoutSessionPageCursor?
+    let calendar: Calendar
 }
 
 nonisolated enum HistoryOverviewSnapshotLoader {
     nonisolated static func load(
         modelContext: ModelContext,
         selectedDayFilter: Date?,
-        pageSize: Int
+        pageSize: Int,
+        calendar: Calendar = .current
     ) throws -> HistoryOverviewLoadedSnapshot {
         let repository = WorkoutSessionRepository(modelContext: modelContext)
         let caloriePresentationPolicy = caloriePresentationPolicy(modelContext: modelContext)
@@ -676,7 +686,7 @@ nonisolated enum HistoryOverviewSnapshotLoader {
         let hasMorePages: Bool
         if let selectedDayFilter {
             completedSessions = try snapshots(
-                from: repository.completedSessions(onDay: selectedDayFilter),
+                from: repository.completedSessions(onDay: selectedDayFilter, calendar: calendar),
                 repository: repository,
                 caloriePresentationPolicy: caloriePresentationPolicy
             )
@@ -690,19 +700,14 @@ nonisolated enum HistoryOverviewSnapshotLoader {
             )
             hasMorePages = page.count > pageSize
         }
-        let preparedSnapshots = HistoryOverviewSnapshotBuilder.buildPreparedSnapshots(
-            sessions: completedSessions
-        )
-        let calendarMonth = selectedDayFilter ?? completedSessions.first?.displayDate ?? Date()
-        let month = startOfMonth(for: calendarMonth)
-        let counts = try repository.completedWorkoutCountsByDay(inMonthContaining: month)
+        let page = HistoryOverviewSnapshotBuilder.buildPage(sessions: completedSessions, hasMore: hasMorePages, calendar: calendar)
+        let referenceDate = selectedDayFilter ?? page.newestWorkoutDate ?? Date()
+        let month = calendar.dateInterval(of: .month, for: referenceDate)?.start ?? referenceDate
+        let counts = try repository.completedWorkoutCountsByDay(inMonthContaining: month, calendar: calendar)
         return HistoryOverviewLoadedSnapshot(
-            completedSessions: completedSessions,
-            preparedSnapshots: preparedSnapshots,
-            selectedDayFilter: selectedDayFilter,
+            page: page,
             calendarWorkoutCountsByDay: counts,
-            loadedCalendarMonths: [month],
-            hasMorePages: hasMorePages
+            calendarMonth: month
         )
     }
 
@@ -710,8 +715,8 @@ nonisolated enum HistoryOverviewSnapshotLoader {
         modelContext: ModelContext,
         after cursor: WorkoutSessionPageCursor,
         pageSize: Int,
-        existingSessions: [HistoryOverviewSessionSnapshot] = []
-    ) throws -> HistoryOverviewLoadedSnapshot {
+        calendar: Calendar = .current
+    ) throws -> HistoryOverviewPage {
         let repository = WorkoutSessionRepository(modelContext: modelContext)
         let caloriePresentationPolicy = caloriePresentationPolicy(modelContext: modelContext)
         let page = try repository.completedSessions(after: cursor, limit: pageSize + 1)
@@ -720,34 +725,16 @@ nonisolated enum HistoryOverviewSnapshotLoader {
             repository: repository,
             caloriePresentationPolicy: caloriePresentationPolicy
         )
-        // Merge and format away from the main actor; the caller checks its
-        // generation before publishing this complete replacement snapshot.
-        var existingIDs = Set(existingSessions.map(\.id))
-        let completedSessions = existingSessions + pageSessions.filter { existingIDs.insert($0.id).inserted }
-        let preparedSnapshots = HistoryOverviewSnapshotBuilder.buildPreparedSnapshots(
-            sessions: completedSessions
-        )
-        return HistoryOverviewLoadedSnapshot(
-            completedSessions: completedSessions,
-            preparedSnapshots: preparedSnapshots,
-            selectedDayFilter: nil,
-            calendarWorkoutCountsByDay: [:],
-            loadedCalendarMonths: [],
-            hasMorePages: page.count > pageSize
-        )
+        return HistoryOverviewSnapshotBuilder.buildPage(sessions: pageSessions, hasMore: page.count > pageSize, calendar: calendar)
     }
 
     nonisolated static func loadWorkoutCountsByDay(
         modelContext: ModelContext,
-        month: Date
+        month: Date,
+        calendar: Calendar
     ) throws -> [Date: Int] {
         try WorkoutSessionRepository(modelContext: modelContext)
-            .completedWorkoutCountsByDay(inMonthContaining: month)
-    }
-
-    nonisolated private static func startOfMonth(for date: Date, calendar: Calendar = .current) -> Date {
-        let components = calendar.dateComponents([.year, .month], from: date)
-        return calendar.date(from: components) ?? date
+            .completedWorkoutCountsByDay(inMonthContaining: month, calendar: calendar)
     }
 
     nonisolated private static func snapshots(
@@ -757,8 +744,9 @@ nonisolated enum HistoryOverviewSnapshotLoader {
     ) throws -> [HistoryOverviewSessionSnapshot] {
         let sessionIDs = Set(sessions.map(\.id))
         let exercises = try repository.sessionExercises(sessionIDs: sessionIDs)
-        let addedWeightIDs = try repository.addedWeightExerciseIDs(Set(exercises.map(\.catalogExerciseUUID)))
-        let assistanceIDs = try repository.assistanceExerciseIDs(Set(exercises.map(\.catalogExerciseUUID)))
+        let catalogIDs = Set(exercises.map(\.catalogExerciseUUID))
+        let addedWeightIDs = try repository.addedWeightExerciseIDs(catalogIDs)
+        let assistanceIDs = try repository.assistanceExerciseIDs(catalogIDs)
         let exercisesBySessionID = Dictionary(grouping: exercises, by: \.sessionID)
         let setsBySessionExerciseID = Dictionary(
             grouping: try repository.sessionSets(sessionExerciseIDs: Set(exercises.map(\.id))),
@@ -769,9 +757,11 @@ nonisolated enum HistoryOverviewSnapshotLoader {
             by: \.sessionID
         )
         return sessions.map { session in
+            let exercises = exercisesBySessionID[session.id, default: []]
+            let cardio = cardioBlocksBySessionID[session.id, default: []]
             let rows = HistorySessionSummaryBuilder.rows(
-                for: exercisesBySessionID[session.id, default: []],
-                cardioBlocks: cardioBlocksBySessionID[session.id, default: []],
+                for: exercises,
+                cardioBlocks: cardio,
                 setsBySessionExerciseID: setsBySessionExerciseID,
                 addedWeightIDs: addedWeightIDs, assistanceIDs: assistanceIDs
             )
@@ -781,7 +771,8 @@ nonisolated enum HistoryOverviewSnapshotLoader {
                 calorieMetric: caloriePresentationPolicy.metric(
                     estimatedActiveCalories: session.estimatedActiveCalories,
                     calorieEstimateVersion: session.calorieEstimateVersion
-                )
+                ),
+                isCardioOnly: exercises.isEmpty && !cardio.isEmpty
             )
         }
     }
@@ -797,95 +788,40 @@ nonisolated enum HistoryOverviewSnapshotLoader {
 }
 
 nonisolated enum HistoryOverviewSnapshotBuilder {
-    nonisolated static func build(
+    static func buildPage(
         sessions: [HistoryOverviewSessionSnapshot],
-        selectedDayFilter: Date?,
+        hasMore: Bool,
         calendar: Calendar = .current
-    ) -> HistoryOverviewSnapshot {
-        buildPreparedSnapshots(sessions: sessions, calendar: calendar)
-            .snapshot(for: selectedDayFilter, calendar: calendar)
-    }
-
-    nonisolated static func buildPreparedSnapshots(
-        sessions: [HistoryOverviewSessionSnapshot],
-        calendar: Calendar = .current
-    ) -> HistoryOverviewPreparedSnapshots {
-        let completedSessions = sessions
-
-        var workoutCountsByDay: [Date: Int] = [:]
-        var sessionsByMonth: [Date: [HistoryOverviewSessionSnapshot]] = [:]
-        var sessionsByDayStartAndMonth: [Date: [Date: [HistoryOverviewSessionSnapshot]]] = [:]
-        for session in completedSessions {
-            let sessionDate = session.displayDate
-            let day = startOfDay(for: sessionDate, calendar: calendar)
-            workoutCountsByDay[day, default: 0] += 1
-            let month = startOfMonth(for: sessionDate, calendar: calendar)
-            sessionsByMonth[month, default: []].append(session)
-            sessionsByDayStartAndMonth[day, default: [:]][month, default: []].append(session)
-        }
-
-        let sectionsByDayStart = Dictionary(
-            uniqueKeysWithValues: sessionsByDayStartAndMonth.map { dayStart, sessionsByMonth in
-                (dayStart, makeSections(from: sessionsByMonth))
-            }
-        )
-
-        return HistoryOverviewPreparedSnapshots(
-            allSnapshot: HistoryOverviewSnapshot(
-                workoutCountsByDay: workoutCountsByDay,
-                sections: makeSections(from: sessionsByMonth)
-            ),
-            sectionsByDayStart: sectionsByDayStart
-        )
-    }
-
-    nonisolated private static func makeSections(
-        from sessionsByMonth: [Date: [HistoryOverviewSessionSnapshot]]
-    ) -> [HistoryMonthSection] {
-        sessionsByMonth.keys.sorted(by: >).map { key in
-            makeSection(
-                monthStart: key,
-                sessions: sessionsByMonth[key, default: []]
-            )
-        }
-    }
-
-    nonisolated private static func makeSection(
-        monthStart: Date,
-        sessions: [HistoryOverviewSessionSnapshot]
-    ) -> HistoryMonthSection {
-        let orderedSessions = sessions.sorted { lhs, rhs in
+    ) -> HistoryOverviewPage {
+        // Capture the cursor from the fetched page before filtering duplicates on append.
+        let nextCursor = hasMore ? sessions.last.map {
+            WorkoutSessionPageCursor(completedAt: $0.displayDate, sessionID: $0.id)
+        } : nil
+        let ordered = sessions.sorted { lhs, rhs in
             lhs.displayDate > rhs.displayDate
         }
-
-        return HistoryMonthSection(
-            id: monthStart.formatted(date: .numeric, time: .omitted),
-            title: monthStart.formatted(.dateTime.year().month(.wide)),
-            cards: orderedSessions.map(makeCardData)
-        )
+        let byMonth = Dictionary(grouping: ordered) { session in
+            calendar.dateInterval(of: .month, for: session.displayDate)?.start ?? session.displayDate
+        }
+        let monthFormat = Date.FormatStyle(calendar: calendar, timeZone: calendar.timeZone).year().month(.wide)
+        let cardDateFormat = Date.FormatStyle(date: .abbreviated, time: .shortened, calendar: calendar, timeZone: calendar.timeZone)
+        let sections = byMonth.keys.sorted(by: >).map { month in
+            HistoryMonthSection(
+                id: month,
+                title: month.formatted(monthFormat),
+                cards: byMonth[month, default: []].map { makeCardData($0, dateFormat: cardDateFormat) }
+            )
+        }
+        return HistoryOverviewPage(sections: sections, newestWorkoutDate: ordered.first?.displayDate, nextCursor: nextCursor, calendar: calendar)
     }
 
-    nonisolated static func build(
-        sessions: [WorkoutSession],
-        selectedDayFilter: Date?,
-        calendar: Calendar = .current
-    ) -> HistoryOverviewSnapshot {
-        build(
-            sessions: sessions
-                .filter { $0.status == .completed && $0.archivedAt == nil }
-                .map(HistoryOverviewSessionSnapshot.init(session:)),
-            selectedDayFilter: selectedDayFilter,
-            calendar: calendar
-        )
-    }
-
-    nonisolated private static func makeCardData(_ session: HistoryOverviewSessionSnapshot) -> HistorySessionCardData {
+    nonisolated private static func makeCardData(_ session: HistoryOverviewSessionSnapshot, dateFormat: Date.FormatStyle) -> HistorySessionCardData {
         HistorySessionCardData(
             id: session.id.uuidString,
             sessionID: session.id,
             updatedAtStamp: session.updatedAt.timeIntervalSinceReferenceDate,
             name: session.name,
-            dateText: formattedSessionDate(session),
+            dateText: session.displayDate.formatted(dateFormat),
             durationText: formattedDuration(session.durationSeconds),
             volumeText: formattedVolume(session.totalVolume),
             prsText: "\(session.prHitsCount) PR\(session.prHitsCount == 1 ? "" : "s")",
@@ -894,10 +830,6 @@ nonisolated enum HistoryOverviewSnapshotBuilder {
             summaryRows: session.summaryRows,
             isCardioOnly: session.isCardioOnly
         )
-    }
-
-    nonisolated private static func formattedSessionDate(_ session: HistoryOverviewSessionSnapshot) -> String {
-        session.displayDate.formatted(date: .abbreviated, time: .shortened)
     }
 
     nonisolated private static func formattedDuration(_ seconds: Int) -> String {
@@ -916,29 +848,14 @@ nonisolated enum HistoryOverviewSnapshotBuilder {
         }
         return "\(WGJFormatters.integerString(volume)) kg"
     }
-
-    nonisolated private static func startOfMonth(for date: Date, calendar: Calendar) -> Date {
-        let components = calendar.dateComponents([.year, .month], from: date)
-        return calendar.date(from: components) ?? date
-    }
-
-    nonisolated private static func startOfDay(for date: Date, calendar: Calendar) -> Date {
-        calendar.startOfDay(for: date)
-    }
 }
 
 extension HistoryOverviewSessionSnapshot {
-    nonisolated init(session: WorkoutSession) {
-        self.init(
-            session: session,
-            summaryRows: HistorySessionSummaryBuilder.rows(for: session)
-        )
-    }
-
     nonisolated init(
         session: WorkoutSession,
         summaryRows: [HistorySessionSummaryRow],
-        calorieMetric: WorkoutCalorieMetricPresentation? = nil
+        calorieMetric: WorkoutCalorieMetricPresentation?,
+        isCardioOnly: Bool
     ) {
         self.init(
             id: session.id,
@@ -952,7 +869,7 @@ extension HistoryOverviewSessionSnapshot {
             estimatedActiveCaloriesText: calorieMetric?.text,
             estimatedActiveCaloriesAccessibilityLabel: calorieMetric?.accessibilityLabel,
             summaryRows: summaryRows,
-            isCardioOnly: (session.exercises ?? []).isEmpty && !(session.cardioBlocks ?? []).isEmpty
+            isCardioOnly: isCardioOnly
         )
     }
 }
@@ -1504,9 +1421,8 @@ private struct HistoryWorkoutCalendarSheet: View {
 
     let workoutCountsByDay: [Date: Int]
     let isLoadingMonth: Bool
+    let calendar: Calendar
     let onClose: () -> Void
-
-    private let calendar = Calendar.current
 
     private var orderedWeekdaySymbols: [String] {
         let symbols = calendar.veryShortStandaloneWeekdaySymbols
@@ -1515,7 +1431,7 @@ private struct HistoryWorkoutCalendarSheet: View {
     }
 
     private var monthTitle: String {
-        displayedMonth.formatted(.dateTime.year().month(.wide))
+        displayedMonth.formatted(Date.FormatStyle(calendar: calendar, timeZone: calendar.timeZone).year().month(.wide))
     }
 
     private var gridDays: [HistoryCalendarDay] {
@@ -1535,7 +1451,7 @@ private struct HistoryWorkoutCalendarSheet: View {
             let dayStart = calendar.startOfDay(for: date)
             days.append(
                 HistoryCalendarDay(
-                    id: dayStart.formatted(date: .numeric, time: .omitted),
+                    id: "day-\(dayStart.timeIntervalSinceReferenceDate)",
                     date: dayStart,
                     workoutCount: workoutCountsByDay[dayStart, default: 0],
                     isToday: calendar.isDateInToday(dayStart),
@@ -1565,6 +1481,7 @@ private struct HistoryWorkoutCalendarSheet: View {
                             .frame(width: 36, height: 36)
                     }
                     .buttonStyle(WGJGhostButtonStyle())
+                    .accessibilityLabel("Previous month")
 
                     Spacer()
 
@@ -1594,6 +1511,7 @@ private struct HistoryWorkoutCalendarSheet: View {
                             .frame(width: 36, height: 36)
                     }
                     .buttonStyle(WGJGhostButtonStyle())
+                    .accessibilityLabel("Next month")
                 }
 
                 Text("Logged days are highlighted. Darker days have more workouts.")
@@ -1738,8 +1656,7 @@ private struct HistoryWorkoutCalendarSheet: View {
 
     private func moveMonth(by value: Int) {
         guard let moved = calendar.date(byAdding: .month, value: value, to: displayedMonth) else { return }
-        let components = calendar.dateComponents([.year, .month], from: moved)
-        displayedMonth = calendar.date(from: components) ?? moved
+        displayedMonth = calendar.dateInterval(of: .month, for: moved)?.start ?? moved
     }
 
     private func activityLevel(for workoutCount: Int) -> Int {
@@ -1784,7 +1701,7 @@ private struct HistoryWorkoutCalendarSheet: View {
     }
 
     private func accessibilityLabel(for day: HistoryCalendarDay, date: Date) -> String {
-        var parts = [date.formatted(date: .complete, time: .omitted)]
+        var parts = [date.formatted(Date.FormatStyle(date: .complete, calendar: calendar, timeZone: calendar.timeZone))]
         if day.workoutCount > 0 {
             parts.append(day.workoutCount == 1 ? "1 workout logged" : "\(day.workoutCount) workouts logged")
         } else {

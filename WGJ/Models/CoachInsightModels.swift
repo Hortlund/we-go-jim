@@ -26,12 +26,14 @@ nonisolated struct WeeklyCoachSignal: Identifiable, Equatable, Sendable {
 }
 
 nonisolated struct WeeklyCoachInsightSnapshot: Equatable, Sendable {
-    let weekStart: Date
+    let period: DateInterval
+    let calendar: Calendar
+    let baselinePeriod: DateInterval?
     let revisionKey: String
     let baselineWeekCount: Int
     let completedWorkoutCount: Int
-    let totalVolumeDelta: Double
-    let consistencyDelta: Int
+    let totalVolumeDelta: Double?
+    let baselineAverageWorkoutCount: Double?
     let topRisingSignals: [WeeklyCoachSignal]
     let topWatchSignals: [WeeklyCoachSignal]
     let fallbackSummary: String

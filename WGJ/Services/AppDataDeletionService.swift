@@ -64,6 +64,7 @@ nonisolated final class AppDataDeletionService {
         try deleteAll(TemplateExercise.self)
         try deleteAll(WorkoutTemplate.self)
         try deleteAll(TemplateFolder.self)
+        try deleteAll(WorkoutScheduleRecord.self)
 
         try deleteAll(ActiveWorkoutDraftDropStage.self)
         try deleteAll(ActiveWorkoutDraftSet.self)
@@ -184,8 +185,10 @@ nonisolated final class AppDataDeletionService {
         }
     ) async throws {
         var failures: [String] = []
-        do { try await CardioRouteRecorder.shared.reset() }
-        catch { failures.append("Outdoor routes: \(error.localizedDescription)") }
+        do {
+            try await CardioRouteRecorder.shared.reset()
+            try await ActiveWorkoutSnapshotStore.shared.removeDiscardedRouteCleanupRecords()
+        } catch { failures.append("Outdoor routes: \(error.localizedDescription)") }
         do { try await resetAppleHealthState() }
         catch { failures.append("Apple Health: \(error.localizedDescription)") }
         clearExerciseImages()

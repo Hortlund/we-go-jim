@@ -2,6 +2,19 @@ import SwiftData
 import SwiftUI
 
 struct MainTabView: View {
+    private enum BackupSheet: Identifiable {
+        case review
+        case progress(CloudBackupOperation)
+
+        var id: UUID? {
+            switch self {
+            case .review: nil
+            case .progress(let operation): operation.id
+            }
+        }
+    }
+
+    @Environment(\.modelContext) private var modelContext
     @Environment(AppTabState.self) private var tabState
     @Environment(WorkoutCompletionPresentationState.self) private var workoutCompletionPresentationState
     @Environment(ActiveWorkoutPresentationState.self) private var activeWorkoutPresentationState
@@ -9,7 +22,20 @@ struct MainTabView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isKeyboardVisible = false
+    @State private var activeWorkoutStripHeight: CGFloat = 0
     @State private var backupProgress = CloudBackupProgressCenter.shared
+    @State private var backupSheet: BackupSheet?
+    @State private var showsBackupProgress = false
+    @State private var backupReviewRequest = CloudBackupReviewRequest()
+    @State private var backupReviewSelection: CloudBackupReview.Selection?
+    @State private var backupReviewError: String?
+
+    private var backupReviewStore: any UserDataCloudBackupStoring {
+        #if DEBUG
+        if let store = CloudBackupProgressUITestScenario.reviewStore { return store }
+        #endif
+        return CloudKitUserDataCloudBackupStore()
+    }
 
     private var overlayAnimation: Animation {
         WGJMotion.overlayAnimation(reduceMotion: reduceMotion)
@@ -20,13 +46,28 @@ struct MainTabView: View {
     }
 
     var body: some View {
+        if #available(iOS 27.1, *) {
+            MainTabBarLayout { usesVerticalTabChrome in
+                tabs(usesVerticalTabChrome: usesVerticalTabChrome)
+            }
+        } else {
+            tabs(usesVerticalTabChrome: false)
+        }
+    }
+
+    private func tabs(usesVerticalTabChrome: Bool) -> some View {
         @Bindable var tabState = tabState
         @Bindable var workoutCompletionPresentationState = workoutCompletionPresentationState
         @Bindable var activeWorkoutPresentationState = activeWorkoutPresentationState
 
-        GeometryReader { proxy in
+        return GeometryReader { proxy in
             let bottomSafeAreaInset = proxy.safeAreaInsets.bottom
-            let overlayBottomInset = activeWorkoutOverlayBottomInset(size: proxy.size)
+            let stripBottomGap = MainTabOverlayLayoutPolicy.activeWorkoutStripBottomGap(
+                screenHeight: proxy.size.height,
+                usesModernTabChrome: usesModernTabChrome,
+                usesVerticalTabChrome: usesVerticalTabChrome
+            )
+            let overlayBottomInset = activeWorkoutOverlayBottomInset(stripBottomGap: stripBottomGap)
 
             ZStack(alignment: .bottom) {
                 TabView(selection: $tabState.selectedTab) {
@@ -89,12 +130,14 @@ struct MainTabView: View {
                 .tint(WGJTheme.accentBlue)
                 .wgjTabChrome()
                 .environment(\.activeWorkoutOverlayBottomInset, overlayBottomInset)
+                .environment(\.cloudBackupReviewRequest, backupReviewRequest)
 
                 MainTabBottomOverlayChrome(
-                    size: proxy.size,
+                    stripHeight: $activeWorkoutStripHeight,
                     bottomSafeAreaInset: bottomSafeAreaInset,
                     isKeyboardVisible: isKeyboardVisible,
-                    usesModernTabChrome: usesModernTabChrome,
+                    stripBottomGap: stripBottomGap,
+                    overlayBottomInset: overlayBottomInset,
                     overlayAnimation: overlayAnimation,
                     activeWorkoutAnimation: activeWorkoutOverlayAnimation,
                     onPresentActiveWorkout: presentActiveWorkout
@@ -105,22 +148,52 @@ struct MainTabView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .overlay(alignment: .top) {
-                CloudBackupStatusBannerHost(topSafeAreaInset: proxy.safeAreaInsets.top)
+                CloudBackupStatusBannerHost(topSafeAreaInset: proxy.safeAreaInsets.top, onReview: backupReviewRequest.request)
                     .ignoresSafeArea(edges: .top)
             }
-            .sheet(item: $backupProgress.presentedOperation, onDismiss: { backupProgress.didDismiss() }) { operation in
-                CloudBackupProgressSheet(operation: operation)
+            .sheet(item: $backupSheet, onDismiss: didDismissBackupSheet) { sheet in
+                switch sheet {
+                case .review:
+                    CloudBackupReviewSheet(backupStore: backupReviewStore) { backupReviewSelection = $0 }
+                case .progress(let operation):
+                    CloudBackupProgressSheet(operation: operation, onReview: backupReviewRequest.request)
+                }
+            }
+            .onChange(of: backupProgress.presentedOperation?.id, initial: true) { _, _ in
+                presentPendingBackupSheet()
+            }
+            .onChange(of: backupReviewRequest.isPending) { _, pending in
+                if pending { presentPendingBackupSheet() }
+            }
+            .alert("Couldn’t start backup recovery", isPresented: Binding(
+                get: { backupReviewError != nil },
+                set: { if !$0 { backupReviewError = nil } }
+            )) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(backupReviewError ?? "")
             }
             .task {
                 #if DEBUG
-                await CloudBackupProgressUITestScenario.installIfRequested()
+                await CloudBackupProgressUITestScenario.installIfRequested(container: modelContext.container,
+                    workoutCompletion: workoutCompletionPresentationState)
                 #endif
             }
             .fullScreenCover(
                 item: $workoutCompletionPresentationState.presentedWorkout,
-                onDismiss: { workoutCompletionPresentationState.didDismiss() }
+                onDismiss: {
+                    workoutCompletionPresentationState.didDismiss()
+                    presentPendingBackupSheet()
+                }
             ) { presentation in
-                WorkoutCompletionSummaryView(sessionID: presentation.sessionID)
+                WorkoutCompletionSummaryView(
+                    sessionID: presentation.sessionID,
+                    nextScheduledWorkoutName: presentation.nextScheduledWorkoutName,
+                    onReviewBackup: {
+                        backupReviewRequest.request()
+                        workoutCompletionPresentationState.dismiss()
+                    }
+                )
                     .interactiveDismissDisabled()
             }
             .wgjTrackKeyboardVisibility(
@@ -141,7 +214,46 @@ struct MainTabView: View {
         }
     }
 
-    private func activeWorkoutOverlayBottomInset(size: CGSize) -> CGFloat {
+    private func presentPendingBackupSheet() {
+        guard backupSheet == nil, !showsBackupProgress,
+              !workoutCompletionPresentationState.hasPendingOrPresentedWorkout else { return }
+        if let operation = backupProgress.presentedOperation {
+            showsBackupProgress = true
+            backupSheet = .progress(operation)
+        } else if backupReviewRequest.isPending {
+            backupReviewRequest.isPending = false
+            backupSheet = .review
+        }
+    }
+
+    private func didDismissBackupSheet() {
+        if showsBackupProgress {
+            showsBackupProgress = false
+            backupProgress.didDismiss()
+        }
+        if let selection = backupReviewSelection {
+            backupReviewSelection = nil
+            Task { await applyBackupReview(selection) }
+        }
+        presentPendingBackupSheet()
+    }
+
+    private func applyBackupReview(_ selection: CloudBackupReview.Selection) async {
+        let runtime = AppRuntimeState.shared
+        do {
+            try await UserDataCloudBackupService.applyReview(selection, container: modelContext.container, store: backupReviewStore)
+        } catch {
+            if runtime.cloudBackupSessionRevision == selection.sessionRevision,
+               (error as? UserDataCloudBackupSafetyError)?.offersBackupReview == true {
+                runtime.updateUserDataSyncStatus(.needsReview(backupAt: runtime.cloudBackupUpdatedAt))
+            }
+            if backupProgress.presentedOperation == nil {
+                backupReviewError = error.localizedDescription
+            }
+        }
+    }
+
+    private func activeWorkoutOverlayBottomInset(stripBottomGap: CGFloat) -> CGFloat {
         guard activeWorkoutPresentationState.activeSessionID != nil,
               activeWorkoutPresentationState.isActiveWorkoutStripCollapsed,
               !isKeyboardVisible
@@ -150,7 +262,8 @@ struct MainTabView: View {
         }
 
         return MainTabOverlayLayoutPolicy.activeWorkoutScrollBottomInset(
-            stripBottomGap: activeWorkoutStripBottomGap(size: size)
+            stripHeight: activeWorkoutStripHeight,
+            stripBottomGap: stripBottomGap
         )
     }
 
@@ -190,13 +303,6 @@ struct MainTabView: View {
         return max(value, 0)
     }
 
-    private func activeWorkoutStripBottomGap(size: CGSize) -> CGFloat {
-        MainTabOverlayLayoutPolicy.activeWorkoutStripBottomGap(
-            screenHeight: size.height,
-            usesModernTabChrome: usesModernTabChrome
-        )
-    }
-
     private var usesModernTabChrome: Bool {
         if #available(iOS 26.0, *) {
             return true
@@ -216,6 +322,7 @@ private struct CloudBackupStatusBannerHost: View {
     @Environment(\.userDataSyncStatus) private var userDataSyncStatus
 
     let topSafeAreaInset: CGFloat
+    let onReview: () -> Void
 
     @State private var presentation = CloudBackupBannerPresentation()
     @State private var backupProgress = CloudBackupProgressCenter.shared
@@ -254,28 +361,37 @@ private struct CloudBackupStatusBannerHost: View {
             .allowsHitTesting(false)
             .accessibilityIdentifier("cloud-backup-status-banner")
         } else if let banner = presentation.status, backupProgress.presentedOperation == nil {
-            WGJTransientBanner(
-                title: cloudBackupBannerTitle(for: banner),
-                message: cloudBackupBannerMessage(for: banner),
-                icon: cloudBackupBannerIcon(for: banner),
-                tint: cloudBackupBannerTint(for: banner),
-                style: .topDocked,
-                topInset: topSafeAreaInset,
-                showsActivity: presentation.showsActivity && (banner.state == .checking || banner.state == .pending)
-            )
-            .frame(maxWidth: .infinity, alignment: .top)
-            .allowsHitTesting(false)
+            Group {
+                if banner.state == .needsReview {
+                    Button(action: onReview) {
+                        statusBanner(banner).contentShape(Rectangle())
+                    }
+                        .buttonStyle(.plain)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityHint("Opens your backup options")
+                        .accessibilityIdentifier("cloud-backup-review-banner")
+                } else {
+                    statusBanner(banner)
+                        .allowsHitTesting(false)
+                        .accessibilityIdentifier("cloud-backup-status-banner")
+                }
+            }
             .transition(.move(edge: .top).combined(with: .opacity))
-            .accessibilityIdentifier("cloud-backup-status-banner")
         }
     }
 
-    private func cloudBackupBannerTitle(for status: UserDataSyncStatusSnapshot) -> String {
-        status.title
-    }
-
-    private func cloudBackupBannerMessage(for status: UserDataSyncStatusSnapshot) -> String? {
-        status.detail.isEmpty ? nil : status.detail
+    private func statusBanner(_ status: UserDataSyncStatusSnapshot) -> some View {
+        WGJTransientBanner(
+            title: status.title,
+            message: status.detail.isEmpty ? nil : status.detail,
+            icon: cloudBackupBannerIcon(for: status),
+            tint: cloudBackupBannerTint(for: status),
+            style: .topDocked,
+            topInset: topSafeAreaInset,
+            showsActivity: presentation.showsActivity && (status.state == .checking || status.state == .pending),
+            trailingSymbol: status.state == .needsReview ? "chevron.right" : nil
+        )
+        .frame(maxWidth: .infinity, alignment: .top)
     }
 
     private func cloudBackupBannerIcon(for status: UserDataSyncStatusSnapshot) -> String {
@@ -288,7 +404,7 @@ private struct CloudBackupStatusBannerHost: View {
             return "icloud.and.arrow.up"
         case .backedUp:
             return "checkmark.icloud.fill"
-        case .checkFailed, .degraded:
+        case .checkFailed, .degraded, .needsReview:
             return "exclamationmark.icloud.fill"
         case .localOnly:
             return "icloud.slash"
@@ -305,7 +421,7 @@ private struct CloudBackupStatusBannerHost: View {
             return WGJTheme.accentBlue
         case .backedUp:
             return WGJTheme.success
-        case .checkFailed, .degraded:
+        case .checkFailed, .degraded, .needsReview:
             return WGJTheme.accentGold
         case .localOnly:
             return WGJTheme.textSecondary
@@ -313,14 +429,26 @@ private struct CloudBackupStatusBannerHost: View {
     }
 }
 
+@available(iOS 27.1, *)
+private struct MainTabBarLayout<Content: View>: View {
+    @Environment(\.toolbarVerticalEdge) private var toolbarVerticalEdge
+
+    let content: (Bool) -> Content
+
+    var body: some View {
+        content(toolbarVerticalEdge != nil)
+    }
+}
+
 private struct MainTabBottomOverlayChrome: View {
     @Environment(ActiveWorkoutPresentationState.self) private var activeWorkoutPresentationState
     @Environment(RestTimerState.self) private var restTimerState
+    @Binding var stripHeight: CGFloat
 
-    let size: CGSize
     let bottomSafeAreaInset: CGFloat
     let isKeyboardVisible: Bool
-    let usesModernTabChrome: Bool
+    let stripBottomGap: CGFloat
+    let overlayBottomInset: CGFloat
     let overlayAnimation: Animation
     let activeWorkoutAnimation: Animation
     let onPresentActiveWorkout: (UUID) -> Void
@@ -333,6 +461,9 @@ private struct MainTabBottomOverlayChrome: View {
             {
                 ActiveWorkoutStripView(sessionID: activeSessionID) {
                     onPresentActiveWorkout(activeSessionID)
+                }
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+                    stripHeight = height
                 }
                 .padding(.bottom, activeWorkoutStripBottomLift)
                 .transition(activeWorkoutStripTransition)
@@ -364,21 +495,14 @@ private struct MainTabBottomOverlayChrome: View {
     }
 
     private var activeWorkoutStripBottomLift: CGFloat {
-        bottomSafeAreaInset + activeWorkoutStripBottomGap
+        bottomSafeAreaInset + stripBottomGap
     }
 
     private var popupBottomLift: CGFloat {
-        if activeWorkoutPresentationState.isActiveWorkoutStripCollapsed {
-            return activeWorkoutStripBottomLift + 82
+        if overlayBottomInset > 0 {
+            return bottomSafeAreaInset + overlayBottomInset
         }
         return bottomSafeAreaInset + 72
-    }
-
-    private var activeWorkoutStripBottomGap: CGFloat {
-        MainTabOverlayLayoutPolicy.activeWorkoutStripBottomGap(
-            screenHeight: size.height,
-            usesModernTabChrome: usesModernTabChrome
-        )
     }
 }
 

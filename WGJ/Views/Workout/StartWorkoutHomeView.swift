@@ -17,6 +17,7 @@ struct StartWorkoutHomeView: View {
 
     @State private var expandedFolderIDs = StartWorkoutFolderExpansionPersistence.load()
     @State private var selectedTemplatePreview: StartWorkoutTemplatePreview?
+    @State private var scheduleSheet: WorkoutScheduleSheetRoute?
     @State private var templateEditorContext: StartWorkoutTemplateEditorContext?
     @State private var controller = StartWorkoutHomeController()
 
@@ -56,20 +57,9 @@ struct StartWorkoutHomeView: View {
 
     private var baseScreen: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 20) {
-                VStack(alignment: .leading, spacing: 0) {
-                    WGJRootHeader("Start Workout", subtitle: "Pick a template or start fresh.")
-                    BirthdayHomeSection(bursts: $birthdayBursts, canCelebrate:
-                        activeWorkoutCoordinator.storedSnapshot == nil
-                        && !completionPresentationState.hasPendingOrPresentedWorkout
-                        && selectedTemplatePreview == nil && templateEditorContext == nil
-                        && !showingFolderEditor && !showingTemplateImporter && shareSheetItem == nil)
-                }
-
-                if WGJTheme.isChristmas { WGJChristmasWelcome() }
-
-                quickStartSection
-                templateWorkspaceSection
+            LazyVStack(alignment: .leading, spacing: 0) {
+                startWorkoutActions
+                    .padding(.bottom, 20)
 
                 if controller.snapshot.sections.isEmpty {
                     WGJEmptyStateCard(
@@ -78,16 +68,15 @@ struct StartWorkoutHomeView: View {
                         icon: "folder"
                     )
                 } else {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        ForEach(controller.snapshot.sections) { section in
-                            templateSectionCard(section)
-                        }
+                    ForEach(controller.snapshot.sections) { section in
+                        templateSection(section)
                     }
                 }
             }
             .padding(.top, 8)
             .padding(16)
         }
+        .accessibilityIdentifier("start-workout-scroll-view")
         .wgjScreenBackground()
         .overlay {
             if !reduceMotion {
@@ -101,6 +90,27 @@ struct StartWorkoutHomeView: View {
         .toolbar(.hidden, for: .navigationBar)
     }
 
+    private var startWorkoutActions: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 0) {
+                WGJRootHeader("Start Workout", subtitle: "Pick a template or start fresh.")
+                BirthdayHomeSection(bursts: $birthdayBursts, canCelebrate:
+                    activeWorkoutCoordinator.storedSnapshot == nil
+                    && !completionPresentationState.hasPendingOrPresentedWorkout
+                    && selectedTemplatePreview == nil && templateEditorContext == nil && scheduleSheet == nil
+                    && !showingFolderEditor && !showingTemplateImporter && shareSheetItem == nil)
+            }
+
+            if WGJTheme.isChristmas { WGJChristmasWelcome() }
+
+            quickStartSection
+            if let schedule = controller.snapshot.workoutSchedule {
+                scheduleCard(schedule)
+            }
+            templateWorkspaceSection
+        }
+    }
+
     private var sheetPresentedScreen: some View {
         baseScreen
             .sheet(item: $selectedTemplatePreview) { preview in
@@ -108,7 +118,7 @@ struct StartWorkoutHomeView: View {
                     preview: preview,
                     isStarting: isPreparingActiveWorkoutStart,
                     onStart: {
-                        requestStartFromTemplate(templateID: preview.templateID)
+                        requestStartFromTemplate(templateID: preview.templateID, scheduleTurnID: preview.scheduleTurnID)
                     },
                     onEdit: {
                         editTemplate(templateID: preview.templateID, folderID: preview.folderID)
@@ -120,6 +130,9 @@ struct StartWorkoutHomeView: View {
                         )
                     }
                 )
+            }
+            .sheet(item: $scheduleSheet) { route in
+                WorkoutScheduleSheet(route: route, controller: controller, applyChange: applyScheduleChange)
             }
             .sheet(item: $shareSheetItem) { sheet in
                 WGJActivityShareSheet(activityItems: [sheet.fileURL]) {
@@ -255,6 +268,26 @@ struct StartWorkoutHomeView: View {
             ) { _ in
                 markHomeDirtyAndReloadIfActive()
             }
+            .onReceive(
+                NotificationCenter.default.publisher(for: .wgjWorkoutScheduleDidAdvance).receive(on: RunLoop.main)
+            ) { _ in
+                markHomeDirtyAndReloadIfActive()
+            }
+    }
+
+    private func scheduleCard(_ schedule: WorkoutSchedule) -> some View {
+        let templates = controller.snapshot.templates
+        let next = schedule.nextStep.flatMap { step in templates.first { $0.id == step.templateID } }
+        let following = schedule.steps.count > 1 ? schedule.followingStep.flatMap { step in
+            templates.first { $0.id == step.templateID }
+        } : nil
+        return WorkoutScheduleCard(
+            schedule: schedule,
+            nextTemplate: next,
+            followingTemplate: following,
+            start: { templateID in presentTemplatePreview(templateID: templateID, scheduleTurnID: schedule.turnID) },
+            manage: { scheduleSheet = .manage }
+        )
     }
 
     private var quickStartSection: some View {
@@ -333,64 +366,101 @@ struct StartWorkoutHomeView: View {
             VStack(alignment: .leading, spacing: 12) {
                 addTemplateButton
                 templateLibraryUtilityRow
+                if controller.snapshot.workoutSchedule == nil, !controller.snapshot.templates.isEmpty {
+                    Button {
+                        scheduleSheet = .create
+                    } label: {
+                        StartWorkoutInlineActionLabel(title: "Create Schedule", systemImage: "repeat", tint: WGJTheme.accentCyan)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("workout-schedule-create")
+                }
             }
         }
         .padding(14)
         .wgjCardContainer(strong: true)
     }
 
-    private func templateSectionCard(_ section: StartWorkoutTemplateSection) -> some View {
+    private func templateSection(_ section: StartWorkoutTemplateSection) -> some View {
         let isExpanded = isSectionExpanded(section.id)
-        let folder = folder(for: section.id)
+        let strong = isExpanded && section.isUnfiled
 
-        return VStack(spacing: 0) {
-            HStack(alignment: .center, spacing: 12) {
-                folderBadge(systemImage: section.systemImage, tint: section.isUnfiled ? WGJTheme.accentCyan : WGJTheme.accentBlue)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(section.title)
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(WGJTheme.textPrimary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Text(sectionCountText(section.templates.count))
-                        .font(.caption)
-                        .foregroundStyle(WGJTheme.textSecondary)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                if let folder {
-                    Button {
-                        createTemplate(in: section.folderIDForCreation)
-                    } label: {
-                        StartWorkoutUtilityIcon(systemImage: "plus", tint: WGJTheme.accentBlue)
-                    }
-                    .buttonStyle(.plain)
-
-                    folderActionsMenu(for: folder)
-                }
-
-                Button {
-                    toggleSectionExpansion(section.id)
-                } label: {
-                    StartWorkoutUtilityIcon(
-                        systemImage: "chevron.down",
-                        tint: WGJTheme.textSecondary
-                    )
-                    .rotationEffect(.degrees(isExpanded ? 180 : 0))
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(14)
-
+        // The scroll view's lazy stack measures each template independently of its folder.
+        return Section {
             if isExpanded {
-                expandedTemplateSectionContent(section)
+                if let last = section.templates.last {
+                    ForEach(section.templates) { template in
+                        VStack(spacing: 0) {
+                            sectionDivider.padding(.leading, template.id == section.templates.first?.id ? 0 : 14)
+                            templateRow(template)
+                        }
+                        .modifier(StartWorkoutFolderCardSegment(
+                            strong: strong,
+                            roundedEdges: template.id == last.id ? .bottom : []
+                        ))
+                        .transition(folderContentTransition)
+                    }
+                } else {
+                    VStack(spacing: 0) {
+                        sectionDivider
+                        emptySectionState(section)
+                    }
+                    .modifier(StartWorkoutFolderCardSegment(strong: strong, roundedEdges: .bottom))
                     .transition(folderContentTransition)
+                }
+            }
+        } header: {
+            templateSectionHeader(section, isExpanded: isExpanded)
+                .modifier(StartWorkoutFolderCardSegment(strong: strong, roundedEdges: isExpanded ? .top : .all))
+        } footer: {
+            if section.id != controller.snapshot.sections.last?.id {
+                Color.clear
+                    .frame(height: 12)
+                    .accessibilityHidden(true)
             }
         }
-        .animation(folderExpansionAnimation, value: isExpanded)
-        .wgjCardContainer(strong: isExpanded && section.isUnfiled)
+    }
+
+    private func templateSectionHeader(_ section: StartWorkoutTemplateSection, isExpanded: Bool) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            folderBadge(systemImage: section.systemImage, tint: section.isUnfiled ? WGJTheme.accentCyan : WGJTheme.accentBlue)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(section.title)
+                    .font(.headline.weight(.semibold))
+                    .foregroundStyle(WGJTheme.textPrimary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text(sectionCountText(section.templates.count))
+                    .font(.caption)
+                    .foregroundStyle(WGJTheme.textSecondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let folder = folder(for: section.id) {
+                Button {
+                    createTemplate(in: section.folderIDForCreation)
+                } label: {
+                    StartWorkoutUtilityIcon(systemImage: "plus", tint: WGJTheme.accentBlue)
+                }
+                .buttonStyle(.plain)
+
+                folderActionsMenu(for: folder)
+            }
+
+            Button {
+                toggleSectionExpansion(section.id)
+            } label: {
+                StartWorkoutUtilityIcon(
+                    systemImage: "chevron.down",
+                    tint: WGJTheme.textSecondary
+                )
+                .rotationEffect(.degrees(isExpanded ? 180 : 0))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(14)
     }
 
     private func folderBadge(systemImage: String, tint: Color) -> some View {
@@ -416,27 +486,6 @@ struct StartWorkoutHomeView: View {
         Rectangle()
             .fill(WGJTheme.rowDivider.opacity(0.55))
             .frame(height: 1)
-    }
-
-    private func expandedTemplateSectionContent(_ section: StartWorkoutTemplateSection) -> some View {
-        LazyVStack(spacing: 0) {
-            sectionDivider
-
-            if section.templates.isEmpty {
-                emptySectionState(section)
-            } else {
-                ForEach(section.templates) { template in
-                    VStack(spacing: 0) {
-                        templateRow(template)
-
-                        if template.id != section.templates.last?.id {
-                            sectionDivider
-                                .padding(.leading, 14)
-                        }
-                    }
-                }
-            }
-        }
     }
 
     private func templateRow(_ template: StartWorkoutTemplateRowSnapshot) -> some View {
@@ -721,7 +770,7 @@ struct StartWorkoutHomeView: View {
         }
     }
 
-    private func requestStartFromTemplate(templateID: UUID) {
+    private func requestStartFromTemplate(templateID: UUID, scheduleTurnID: UUID?) {
         guard !isPreparingActiveWorkoutStart else { return }
         if let activeSessionID = activeWorkoutPresentationState.activeSessionID {
             selectedTemplatePreview = nil
@@ -729,17 +778,18 @@ struct StartWorkoutHomeView: View {
             return
         }
 
-        startFromTemplate(templateID: templateID)
+        startFromTemplate(templateID: templateID, scheduleTurnID: scheduleTurnID)
     }
 
-    private func startFromTemplate(templateID: UUID) {
+    private func startFromTemplate(templateID: UUID, scheduleTurnID: UUID?) {
         isPreparingActiveWorkoutStart = true
         let backgroundStore = startWorkoutBackgroundStore
         Task.detached(priority: .userInitiated) {
             do {
                 let preparation = try await Self.prepareActiveWorkoutStart(
                     templateID: templateID,
-                    backgroundStore: backgroundStore
+                    backgroundStore: backgroundStore,
+                    scheduleTurnID: scheduleTurnID
                 )
                 await handleActiveWorkoutStartCompleted(preparation, clearSelectedTemplatePreview: true)
             } catch {
@@ -751,7 +801,8 @@ struct StartWorkoutHomeView: View {
     nonisolated private static func prepareActiveWorkoutStart(
         templateID: UUID?,
         backgroundStore: AppBackgroundStore,
-        cardioSelection: ExerciseCatalogSelection? = nil
+        cardioSelection: ExerciseCatalogSelection? = nil,
+        scheduleTurnID: UUID? = nil
     ) async throws -> ActiveWorkoutStartPreparation {
         let importedLegacy = try await backgroundStore.performWrite("start-workout.import-legacy-active-session") { backgroundContext in
             try ActiveWorkoutSessionFactory(modelContext: backgroundContext)
@@ -760,23 +811,20 @@ struct StartWorkoutHomeView: View {
 
         if let importedLegacy {
             return ActiveWorkoutStartPreparation(
-                sessionID: importedLegacy.id,
                 isExistingConflict: true,
                 runtimeSession: importedLegacy,
-                previousPerformanceResolutionByExerciseID: [:],
                 firstRenderSnapshot: nil
             )
         }
 
         let runtimePreparation = try await backgroundStore.perform("start-workout.prepare-runtime-session") { backgroundContext in
-            try Self.prepareActiveWorkoutStart(templateID: templateID, modelContext: backgroundContext, cardioSelection: cardioSelection)
+            try Self.prepareActiveWorkoutStart(templateID: templateID, modelContext: backgroundContext,
+                cardioSelection: cardioSelection, scheduleTurnID: scheduleTurnID)
         }
 
         return ActiveWorkoutStartPreparation(
-            sessionID: runtimePreparation.session.id,
             isExistingConflict: false,
             runtimeSession: runtimePreparation.session,
-            previousPerformanceResolutionByExerciseID: [:],
             firstRenderSnapshot: runtimePreparation.firstRenderSnapshot
         )
     }
@@ -784,12 +832,18 @@ struct StartWorkoutHomeView: View {
     nonisolated private static func prepareActiveWorkoutStart(
         templateID: UUID?,
         modelContext: ModelContext,
-        cardioSelection: ExerciseCatalogSelection? = nil
+        cardioSelection: ExerciseCatalogSelection? = nil,
+        scheduleTurnID: UUID? = nil
     ) throws -> ActiveWorkoutStartRuntimePreparation {
+        if let scheduleTurnID, let templateID {
+            try WorkoutScheduleRepository(modelContext: modelContext)
+                .validateStart(turnID: scheduleTurnID, templateID: templateID)
+        }
         let factory = ActiveWorkoutSessionFactory(modelContext: modelContext)
         var session = try templateID.map {
             try factory.createSessionFromTemplate(templateID: $0)
         } ?? factory.createEmptySession()
+        session.scheduleTurnID = scheduleTurnID
         if let cardioSelection {
             let unit = try ProfileRepository(modelContext: modelContext).currentProfile()?.preferredDistanceUnit
                 ?? .regionalDefault(locale: .current)
@@ -806,19 +860,14 @@ struct StartWorkoutHomeView: View {
     }
 
     private func handlePreparedActiveWorkoutStart(_ preparation: ActiveWorkoutStartPreparation) {
-        if let runtimeSession = preparation.runtimeSession {
-            _ = activeWorkoutCoordinator.send(.start(runtimeSession))
-        }
+        let runtimeSession = preparation.runtimeSession
+        _ = activeWorkoutCoordinator.send(.start(runtimeSession, isNew: !preparation.isExistingConflict))
         if preparation.isExistingConflict {
-            presentActiveWorkoutConflict(for: preparation.sessionID)
+            presentActiveWorkoutConflict(for: runtimeSession.id)
             return
         }
 
-        if let runtimeSession = preparation.runtimeSession,
-           let firstRenderSnapshot = preparation.firstRenderSnapshot {
-            _ = activeWorkoutCoordinator.send(.cachePreviousPerformance(
-                firstRenderSnapshot.previousResolutionByExerciseID.mapValues(\.previousBySetIndex)
-            ))
+        if let firstRenderSnapshot = preparation.firstRenderSnapshot {
             _ = activeWorkoutCoordinator.send(.updatePresentation(
                 mode: .presented,
                 scrollTarget: nil,
@@ -828,13 +877,8 @@ struct StartWorkoutHomeView: View {
                 firstRenderSnapshot,
                 for: runtimeSession.id
             )
-        } else {
-            activeWorkoutPresentationState.stagePreparedPreviousPerformanceResolution(
-                preparation.previousPerformanceResolutionByExerciseID,
-                for: preparation.sessionID
-            )
         }
-        presentActiveWorkout(sessionID: preparation.sessionID)
+        presentActiveWorkout(sessionID: runtimeSession.id)
     }
 
     @MainActor
@@ -844,7 +888,7 @@ struct StartWorkoutHomeView: View {
         cardioSelection: ExerciseCatalogSelection? = nil
     ) {
         if cardioSelection != nil, !preparation.isExistingConflict,
-           let activity = preparation.runtimeSession?.cardioBlocks.first,
+           let activity = preparation.runtimeSession.cardioBlocks.first,
            CardioRecordingPolicy.usesSessionScreen(activity) {
             activeWorkoutPresentationState.pendingCardioRecordingActivityID = activity.id
         }
@@ -857,6 +901,10 @@ struct StartWorkoutHomeView: View {
 
     @MainActor
     private func handleActiveWorkoutStartFailed(_ error: Error) {
+        if selectedTemplatePreview?.scheduleTurnID != nil {
+            selectedTemplatePreview = nil
+            markHomeDirtyAndReloadIfActive()
+        }
         showError(error)
         isPreparingActiveWorkoutStart = false
     }
@@ -1196,11 +1244,15 @@ struct StartWorkoutHomeView: View {
     }
 
     @MainActor
-    private func presentTemplatePreview(templateID: UUID) {
+    private func presentTemplatePreview(templateID: UUID, scheduleTurnID: UUID? = nil) {
         Task { @MainActor in
             do {
-                guard let preview = try await makeTemplatePreview(templateID: templateID) else {
+                guard let preview = try await makeTemplatePreview(templateID: templateID, scheduleTurnID: scheduleTurnID) else {
                     selectedTemplatePreview = nil
+                    if scheduleTurnID != nil {
+                        markHomeDirtyAndReloadIfActive()
+                        showError(WorkoutScheduleError.templateUnavailable)
+                    }
                     return
                 }
                 selectedTemplatePreview = preview
@@ -1210,7 +1262,7 @@ struct StartWorkoutHomeView: View {
         }
     }
 
-    private func makeTemplatePreview(templateID: UUID) async throws -> StartWorkoutTemplatePreview? {
+    private func makeTemplatePreview(templateID: UUID, scheduleTurnID: UUID?) async throws -> StartWorkoutTemplatePreview? {
         let backgroundStore = startWorkoutBackgroundStore
         return try await backgroundStore.perform("start-workout.template.preview") { backgroundContext in
             guard let template = try TemplateRepository(modelContext: backgroundContext).template(id: templateID) else {
@@ -1233,7 +1285,8 @@ struct StartWorkoutHomeView: View {
 
             return StartWorkoutTemplatePreview(
                 template: template,
-                componentResolutionByExerciseID: componentResolutionByExerciseID
+                componentResolutionByExerciseID: componentResolutionByExerciseID,
+                scheduleTurnID: scheduleTurnID
             )
         }
     }
@@ -1241,7 +1294,25 @@ struct StartWorkoutHomeView: View {
     @MainActor
     private func refreshSelectedTemplatePreviewIfNeeded(templateID: UUID) {
         guard selectedTemplatePreview?.templateID == templateID else { return }
-        presentTemplatePreview(templateID: templateID)
+        presentTemplatePreview(templateID: templateID, scheduleTurnID: selectedTemplatePreview?.scheduleTurnID)
+    }
+
+    private func applyScheduleChange(_ change: WorkoutScheduleChange) async throws {
+        let schedule = try await startWorkoutBackgroundStore.perform("start-workout.schedule.change") { context -> WorkoutSchedule? in
+            let repository = WorkoutScheduleRepository(modelContext: context)
+            switch change {
+            case let .save(id, name, steps, startingStepID):
+                return try repository.save(id: id, name: name, steps: steps, startingStepID: startingStepID)
+            case let .selectNext(id, stepID):
+                return try repository.selectNext(scheduleID: id, stepID: stepID)
+            case let .skip(turnID):
+                return try repository.skip(turnID: turnID)
+            case let .remove(id):
+                try repository.remove(scheduleID: id)
+                return nil
+            }
+        }
+        controller.snapshot.workoutSchedule = schedule
     }
 
     @MainActor
@@ -1380,6 +1451,24 @@ private struct StartWorkoutPendingFolderDeletion: Identifiable {
     let id: UUID
     let name: String
     let templateCount: Int
+}
+
+private struct StartWorkoutFolderCardSegment: ViewModifier {
+    let strong: Bool
+    let roundedEdges: VerticalEdge.Set
+
+    func body(content: Content) -> some View {
+        let overflow = WGJRadius.card * 2
+        content.background {
+            // Clip the card's extended ends to join adjacent rows without extra borders.
+            Color.clear
+                .wgjCardContainer(strong: strong)
+                .padding(.top, roundedEdges.contains(.top) ? 0 : -overflow)
+                .padding(.bottom, roundedEdges.contains(.bottom) ? 0 : -overflow)
+                .clipped()
+                .allowsHitTesting(false)
+        }
+    }
 }
 
 private struct StartWorkoutTemplateRowView: View, Equatable {
@@ -1701,10 +1790,8 @@ private struct PendingTemplateFileTaskKey: Hashable {
 }
 
 private struct ActiveWorkoutStartPreparation: Sendable {
-    let sessionID: UUID
     let isExistingConflict: Bool
-    let runtimeSession: ActiveWorkoutRuntimeSession?
-    let previousPerformanceResolutionByExerciseID: [UUID: WorkoutPreviousPerformanceResolution]
+    let runtimeSession: ActiveWorkoutRuntimeSession
     let firstRenderSnapshot: ActiveWorkoutPreparedFirstRenderSnapshot?
 }
 

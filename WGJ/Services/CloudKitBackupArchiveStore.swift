@@ -93,7 +93,7 @@ extension CloudKitUserDataCloudBackupStore {
     nonisolated func saveArchive(
         _ manifest: BackupManifest,
         chunkFiles: [String: URL],
-        expectedGeneration: String?,
+        expectedRemote: UserDataCloudBackupRemoteMetadata?,
         expectedAccount: String
     ) async throws {
         try manifest.validate()
@@ -107,7 +107,7 @@ extension CloudKitUserDataCloudBackupStore {
         guard pointers[deletionID] == nil else { throw UserDataCloudBackupSafetyError.deletionPending }
         let head = pointers[headID]
         let currentGeneration = try generation(in: head)
-        guard currentGeneration == expectedGeneration else { throw UserDataCloudBackupSafetyError.remoteChanged }
+        guard currentGeneration == expectedRemote?.generation else { throw UserDataCloudBackupSafetyError.remoteChanged }
 
         // Files are bounded to changed aggregates and uploaded in small batches.
         let files = chunkFiles.sorted { $0.key < $1.key }
@@ -158,11 +158,29 @@ extension CloudKitUserDataCloudBackupStore {
         _ = try await WGJPerformance.measureAsync("backup.cloud.manifest") {
             try await database.save(generationRecord)
         }
-        let results = try await WGJPerformance.measureAsync("backup.cloud.commit") {
-            try await database.modifyRecords(saving: [nextHead], deleting: [], savePolicy: .ifServerRecordUnchanged, atomically: true)
+        // A legacy writer uses a separate record and cannot update the archive head's change tag.
+        // Recheck after staging the upload so a changed legacy copy can stop the first archive publication.
+        try await Self.checkLegacyPredecessor(expectedRemote) {
+            guard try await accountIdentifier() == expectedAccount else { throw UserDataCloudBackupSafetyError.accountChanged }
+            return try await fetchLegacyBackupMetadata()
         }
-        guard let result = results.saveResults[headID] else { throw UserDataCloudBackupSafetyError.remoteChanged }
-        _ = try result.get()
+        do {
+            let results = try await WGJPerformance.measureAsync("backup.cloud.commit") {
+                try await database.modifyRecords(saving: [nextHead], deleting: [], savePolicy: .ifServerRecordUnchanged, atomically: true)
+            }
+            guard let result = results.saveResults[headID] else { throw UserDataCloudBackupSafetyError.remoteChanged }
+            _ = try result.get()
+        } catch let error as CKError where error.code == .serverRecordChanged {
+            throw UserDataCloudBackupSafetyError.remoteChanged
+        }
+    }
+
+    nonisolated static func checkLegacyPredecessor(
+        _ expected: UserDataCloudBackupRemoteMetadata?,
+        fetchLegacyMetadata: () async throws -> UserDataCloudBackupRemoteMetadata?
+    ) async throws {
+        guard expected?.generation == nil else { return }
+        guard try await fetchLegacyMetadata() == expected else { throw UserDataCloudBackupSafetyError.remoteChanged }
     }
 
     nonisolated func deleteBackup() async throws {

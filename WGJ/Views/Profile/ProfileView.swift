@@ -64,6 +64,7 @@ struct ProfileView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.isTabActive) private var isTabActive
     @Environment(\.cloudSyncEnabled) private var cloudSyncEnabled
+    @Environment(\.cloudBackupReviewRequest) private var cloudBackupReviewRequest
     @Environment(\.userDataSyncStatus) private var userDataSyncStatus
     @Environment(\.appBackgroundStore) private var appBackgroundStore
     @Environment(AppWarmupState.self) private var appWarmupState
@@ -118,10 +119,12 @@ struct ProfileView: View {
     private var isRefreshingCloudBackupMetadata: Bool { userDataSyncStatus.state == .checking }
     @State private var isForcingCloudBackup = false
     @State private var showsCloudBackupConfirmation = false
-    @State private var showsCloudBackupRecovery = false
     @State private var hasLoadedCloudBackupSummary = false
     private var isCloudBackupProtected: Bool {
         AppRuntimeState.shared.isCloudBackupProtected(from: localCloudBackupSummary)
+    }
+    private var shouldReviewCloudBackup: Bool {
+        AppRuntimeState.shared.needsCloudBackupReview || (hasLoadedCloudBackupSummary && isCloudBackupProtected)
     }
     @State private var showsCloudBackupDetails = false
 
@@ -159,17 +162,13 @@ struct ProfileView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .navigationDestination(isPresented: $showsCloudBackupRecovery) {
-            AppStorageDiagnosticsView(showsCloudBackupFirst: true)
-                .toolbar(.visible, for: .navigationBar)
-        }
         .alert("Back up this device to iCloud?", isPresented: $showsCloudBackupConfirmation) {
             Button("Cancel", role: .cancel) {}
             Button("Back Up", role: .destructive) {
                 Task { await forceCloudBackup() }
             }
         } message: {
-            Text("This uploads \(localCloudBackupSummary.completedWorkoutCount) completed workouts, \(localCloudBackupSummary.workoutTemplateCount) templates, and \(localCloudBackupSummary.customExerciseCount) custom exercises, plus your profile and settings. Any existing cloud backup will be replaced, not merged. Data saved only in that backup may be lost.")
+            Text("This saves the WGJ data on this iPhone to iCloud. If iCloud needs to be updated, this iPhone’s data becomes the current backup and any existing iCloud copy becomes the previous backup.")
         }
         .onAppear {
             applyWarmProfileSnapshotIfAvailable()
@@ -202,6 +201,14 @@ struct ProfileView: View {
                 scheduleCoachBriefLoad(enabledWidgets: dashboardContent.enabledWidgets)
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            guard isTabActive, shouldRenderDashboardContent else { return }
+            scheduleCoachBriefLoad(enabledWidgets: dashboardContent.enabledWidgets)
+        }
+        .onChange(of: dashboardContent.coachBrief?.snapshot.revisionKey) {
+            cancelCoachFollowUpLoads()
+            coachFollowUpSummaries = [:]
+        }
         .onDisappear {
             cancelDashboardRender(isTabExit: true)
             cancelTrendSeriesLoad()
@@ -232,6 +239,9 @@ struct ProfileView: View {
                     presentation: coachBrief,
                     followUpSummaries: coachFollowUpSummaries,
                     loadingKinds: loadingCoachFollowUps,
+                    refreshRecap: { snapshot in
+                        try await controller.refreshCoachRecap(for: snapshot, backgroundStore: profileBackgroundStore)
+                    },
                     runFollowUp: loadCoachFollowUp
                 )
                 .wgjSheetSurface()
@@ -560,7 +570,7 @@ struct ProfileView: View {
                 }
             } else if coachBriefLoadState == .loading {
                 VStack(alignment: .leading, spacing: 10) {
-                    WGJSectionHeader("Coach Brief", subtitle: "Preparing your weekly training recap")
+                    WGJSectionHeader("Coach Brief", subtitle: "Last 7 days")
 
                     HStack(spacing: 10) {
                         ProgressView()
@@ -574,9 +584,9 @@ struct ProfileView: View {
                 .wgjCardContainer()
             } else {
                 VStack(alignment: .leading, spacing: 10) {
-                    WGJSectionHeader("Coach Brief", subtitle: "Weekly recap unavailable right now")
+                    WGJSectionHeader("Coach Brief", subtitle: "Recap unavailable")
 
-                    Text("Your dashboard stats are still local and up to date. Pull to refresh or finish another workout to try again.")
+                    Text("Pull to refresh and try again.")
                         .font(.subheadline)
                         .foregroundStyle(WGJTheme.textSecondary)
                 }
@@ -802,8 +812,8 @@ struct ProfileView: View {
             .accessibilityIdentifier("profile-cloud-backup-refresh-button")
 
             Button {
-                if isCloudBackupProtected {
-                    showsCloudBackupRecovery = true
+                if shouldReviewCloudBackup {
+                    cloudBackupReviewRequest?.request()
                 } else {
                     showsCloudBackupConfirmation = true
                 }
@@ -812,8 +822,8 @@ struct ProfileView: View {
                     ProgressView().controlSize(.small)
                 } else {
                     Group {
-                        if isCloudBackupProtected {
-                            Text("Restore")
+                        if shouldReviewCloudBackup {
+                            Text("Review Backup")
                         } else {
                             Text("Back Up")
                         }
@@ -824,9 +834,9 @@ struct ProfileView: View {
             }
             .buttonStyle(WGJCompactGhostButtonStyle())
             .disabled(!cloudSyncEnabled || isForcingCloudBackup || userDataSyncStatus.state == .pending
-                || isLoadingCloudBackupSummary || !hasLoadedCloudBackupSummary)
-            .accessibilityLabel(isCloudBackupProtected ? "Restore Cloud Backup" : "Back Up Now")
-            .accessibilityIdentifier(isCloudBackupProtected ? "profile-cloud-backup-restore-button" : "profile-cloud-backup-now-button")
+                || (!shouldReviewCloudBackup && (isLoadingCloudBackupSummary || !hasLoadedCloudBackupSummary)))
+            .accessibilityLabel(shouldReviewCloudBackup ? "Review Backup" : "Back Up Now")
+            .accessibilityIdentifier(shouldReviewCloudBackup ? "profile-cloud-backup-review-button" : "profile-cloud-backup-now-button")
         }
     }
 
@@ -878,12 +888,6 @@ struct ProfileView: View {
                     }
             }
 
-            if isCloudBackupProtected {
-                Text("Your saved data is in iCloud. Tap Restore to bring it onto this device before making a new backup.")
-                    .font(.subheadline)
-                    .foregroundStyle(WGJTheme.textSecondary)
-            }
-
             Text("Backup comparison")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(WGJTheme.textSecondary)
@@ -921,6 +925,9 @@ struct ProfileView: View {
         if isRefreshingCloudBackupMetadata {
             return "Checking backup details..."
         }
+        if userDataSyncStatus.state == .needsReview {
+            return userDataSyncStatus.detail
+        }
         return "Last backup: \(latestCloudBackupText)"
     }
 
@@ -954,21 +961,9 @@ struct ProfileView: View {
             return "No backup information available"
         }
 
-        let localTotal = localCloudBackupSummary.totalBackedUpItemCount
-        let remoteTotal = remoteCloudBackupSummary.totalBackedUpItemCount
-        guard remoteCloudBackupSummary != localCloudBackupSummary else {
-            return "Cloud and device item counts match"
-        }
-
-        guard localTotal != remoteTotal else {
-            return "Cloud and device item counts differ"
-        }
-
-        if localTotal > remoteTotal {
-            return "\(localTotal - remoteTotal) local item\(localTotal - remoteTotal == 1 ? "" : "s") not backed up yet"
-        }
-
-        return "\(remoteTotal - localTotal) cloud item\(remoteTotal - localTotal == 1 ? "" : "s") not on this device"
+        return remoteCloudBackupSummary == localCloudBackupSummary
+            ? "iCloud and iPhone item counts match"
+            : "iCloud and iPhone item counts differ"
     }
 
     private var cloudBackupComparisonIcon: String {
@@ -976,7 +971,7 @@ struct ProfileView: View {
             return "icloud.slash"
         }
         return remoteCloudBackupSummary == localCloudBackupSummary
-            ? "checkmark.seal.fill"
+            ? "equal.circle"
             : "arrow.left.arrow.right.circle.fill"
     }
 
@@ -984,7 +979,7 @@ struct ProfileView: View {
         guard let remoteCloudBackupSummary else {
             return WGJTheme.textSecondary
         }
-        return remoteCloudBackupSummary == localCloudBackupSummary ? WGJTheme.success : WGJTheme.accentGold
+        return remoteCloudBackupSummary == localCloudBackupSummary ? WGJTheme.textSecondary : WGJTheme.accentGold
     }
 
     private func cloudBackupComparisonTable(scrollProxy: ScrollViewProxy) -> some View {
@@ -1089,7 +1084,7 @@ struct ProfileView: View {
             return "icloud.and.arrow.up"
         case .checking:
             return "magnifyingglass"
-        case .degraded, .checkFailed:
+        case .degraded, .checkFailed, .needsReview:
             return "exclamationmark.icloud.fill"
         case .localOnly:
             return cloudSyncEnabled ? "icloud" : "internaldrive"
@@ -1109,7 +1104,7 @@ struct ProfileView: View {
             return WGJTheme.accentBlue
         case .checking:
             return WGJTheme.accentCyan
-        case .degraded, .checkFailed:
+        case .degraded, .checkFailed, .needsReview:
             return WGJTheme.accentGold
         case .localOnly:
             return cloudSyncEnabled ? WGJTheme.accentCyan : WGJTheme.textSecondary
@@ -1129,6 +1124,9 @@ struct ProfileView: View {
     private func handleInitialActivation() async {
         await joinStartupProfileWarmupIfNeeded()
         await hydrateProfileIfNeeded(force: false)
+        if coachBriefLoadTask == nil, let brief = dashboardContent.coachBrief, brief.snapshot.period.end <= .now {
+            scheduleCoachBriefLoad(enabledWidgets: dashboardContent.enabledWidgets)
+        }
     }
 
     @MainActor
@@ -1261,7 +1259,7 @@ struct ProfileView: View {
     @MainActor
     private func forceCloudBackup() async {
         guard cloudSyncEnabled, !isForcingCloudBackup, hasLoadedCloudBackupSummary,
-              !isLoadingCloudBackupSummary, !isCloudBackupProtected else { return }
+              !isLoadingCloudBackupSummary, !shouldReviewCloudBackup else { return }
 
         isForcingCloudBackup = true
         await BoundaryCloudBackupScheduler.exportManually(container: modelContext.container)
@@ -1324,26 +1322,12 @@ struct ProfileView: View {
                     enabledWidgets: enabledWidgets,
                     backgroundStore: backgroundStore
                 )
-                guard !Task.isCancelled else { return }
+                try Task.checkCancellation()
                 await MainActor.run {
                     guard coachBriefLoadToken == token else { return }
                     dashboardContent.coachBrief = coachBrief
                     coachBriefLoadState = coachBrief == nil ? .failed : .idle
                     persistWarmProfileSnapshotIfNeeded()
-                }
-                if let coachBrief {
-                    let refreshed = try await controller.refreshCoachBriefPresentation(
-                        coachBrief, backgroundStore: backgroundStore
-                    )
-                    try Task.checkCancellation()
-                    await MainActor.run {
-                        guard coachBriefLoadToken == token else { return }
-                        dashboardContent.coachBrief = refreshed
-                        persistWarmProfileSnapshotIfNeeded()
-                    }
-                }
-                await MainActor.run {
-                    guard coachBriefLoadToken == token else { return }
                     coachBriefLoadTask = nil
                     coachBriefLoadToken = nil
                 }
@@ -1675,24 +1659,6 @@ private extension UserDataCloudBackupContentSummary {
         workoutSetCount: 0,
         workoutDropStageCount: 0
     )
-
-    var totalBackedUpItemCount: Int {
-        profileCount
-            + profileWidgetCount
-            + customExerciseCount
-            + templateFolderCount
-            + workoutTemplateCount
-            + templateCardioBlockCount
-            + templateExerciseCount
-            + templateComponentCount
-            + templateSetCount
-            + templateDropStageCount
-            + completedWorkoutCount
-            + workoutCardioBlockCount
-            + workoutExerciseCount
-            + workoutSetCount
-            + workoutDropStageCount
-    }
 
 }
 

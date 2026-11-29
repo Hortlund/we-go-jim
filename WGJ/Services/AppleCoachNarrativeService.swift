@@ -131,26 +131,15 @@ actor AppleCoachNarrativeService {
         try await resolveRecap(for: snapshot, forceRefresh: false)
     }
 
-    /// Display is a local cache read. The caller owns any subsequent generation
-    /// so leaving the screen or backgrounding the app can cancel that work.
-    func recapForDisplay(for snapshot: WeeklyCoachInsightSnapshot) async throws -> CoachNarrativeSummary {
-        try Task.checkCancellation()
-        if let cached = try await cache.recap(
-            weekStart: snapshot.weekStart,
-            revisionKey: snapshot.revisionKey
-        ) {
-            return cached
-        }
-        return fallbackRecap(for: snapshot)
-    }
-
     func refreshRecapIfNeeded(
         for snapshot: WeeklyCoachInsightSnapshot,
         now: Date = .now,
         maxAge: TimeInterval = AppleCoachNarrativeService.recapRefreshMaxAge
     ) async throws -> CoachNarrativeSummary {
+        try Task.checkCancellation()
+        guard snapshot.fallbackSummary.isEmpty else { return Self.measuredRecap(for: snapshot) }
         let shouldRefresh = try await cache.needsRecapRefresh(
-            weekStart: snapshot.weekStart,
+            weekStart: snapshot.period.start,
             revisionKey: snapshot.revisionKey,
             now: now,
             maxAge: maxAge
@@ -162,14 +151,15 @@ actor AppleCoachNarrativeService {
         for snapshot: WeeklyCoachInsightSnapshot,
         forceRefresh: Bool
     ) async throws -> CoachNarrativeSummary {
+        guard snapshot.fallbackSummary.isEmpty else { return Self.measuredRecap(for: snapshot) }
         let cacheKey = CachedCoachNarrative.makeCacheKey(
-            weekStart: snapshot.weekStart,
+            weekStart: snapshot.period.start,
             revisionKey: snapshot.revisionKey
         )
-        let fallbackSummary = fallbackRecap(for: snapshot)
+        let fallbackSummary = Self.measuredRecap(for: snapshot)
         let availabilityProvider = self.availabilityProvider
         let cached = try await cache.recap(
-            weekStart: snapshot.weekStart,
+            weekStart: snapshot.period.start,
             revisionKey: snapshot.revisionKey
         )
         if !forceRefresh, let cached, cached.availabilityMode != .fallback {
@@ -191,7 +181,7 @@ actor AppleCoachNarrativeService {
             persist: { [cache] summary in
                 try await cache.saveRecap(
                     summary,
-                    weekStart: snapshot.weekStart,
+                    weekStart: snapshot.period.start,
                     revisionKey: snapshot.revisionKey
                 )
             }
@@ -203,7 +193,7 @@ actor AppleCoachNarrativeService {
         snapshot: WeeklyCoachInsightSnapshot
     ) async throws -> CoachNarrativeSummary {
         let cacheKey = CachedCoachFollowUpNarrative.makeCacheKey(
-            weekStart: snapshot.weekStart,
+            weekStart: snapshot.period.start,
             revisionKey: snapshot.revisionKey,
             followUpKind: kind
         )
@@ -211,7 +201,7 @@ actor AppleCoachNarrativeService {
         let availabilityProvider = self.availabilityProvider
         let cached = try await cache.followUp(
             kind: kind,
-            weekStart: snapshot.weekStart,
+            weekStart: snapshot.period.start,
             revisionKey: snapshot.revisionKey
         )
         if let cached, cached.availabilityMode != .fallback {
@@ -234,7 +224,7 @@ actor AppleCoachNarrativeService {
                 try await cache.saveFollowUp(
                     summary,
                     kind: kind,
-                    weekStart: snapshot.weekStart,
+                    weekStart: snapshot.period.start,
                     revisionKey: snapshot.revisionKey
                 )
             }
@@ -410,9 +400,8 @@ actor AppleCoachNarrativeService {
     ) -> CoachNarrativeSummary {
         let trimmedHeadline = summary.headline.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedBody = summary.body.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHeadline.isEmpty, !trimmedBody.isEmpty else {
-            return fallback
-        }
+        guard !trimmedHeadline.isEmpty, trimmedHeadline.count <= 72,
+              !trimmedBody.isEmpty, trimmedBody.count <= 280 else { return fallback }
 
         return CoachNarrativeSummary(
             headline: trimmedHeadline,
@@ -421,193 +410,85 @@ actor AppleCoachNarrativeService {
         )
     }
 
-    private func fallbackRecap(for snapshot: WeeklyCoachInsightSnapshot) -> CoachNarrativeSummary {
-        if !snapshot.fallbackSummary.isEmpty {
-            return CoachNarrativeSummary(
-                headline: "Weekly Coach Recap",
+    nonisolated static func measuredRecap(for snapshot: WeeklyCoachInsightSnapshot) -> CoachNarrativeSummary {
+        observations(for: snapshot).first
+            ?? CoachNarrativeSummary(
+                headline: "Training recap",
                 body: snapshot.fallbackSummary,
                 availabilityMode: .fallback
             )
-        }
-
-        var parts: [String] = [
-            workoutCountSentence(snapshot.completedWorkoutCount)
-        ]
-
-        if let risingSignal = snapshot.topRisingSignals.first {
-            parts.append(risingSignal.summary)
-        }
-
-        if let watchSignal = snapshot.topWatchSignals.first {
-            parts.append(watchSignal.summary)
-        } else {
-            parts.append(volumeSentence(snapshot.totalVolumeDelta))
-        }
-
-        return CoachNarrativeSummary(
-            headline: recapHeadline(for: snapshot),
-            body: parts.joined(separator: " "),
-            availabilityMode: .fallback
-        )
     }
 
     private func fallbackFollowUp(
         for kind: CoachFollowUpKind,
         snapshot: WeeklyCoachInsightSnapshot
     ) -> CoachNarrativeSummary {
-        let body: String
+        Self.observations(for: snapshot, kind: kind).first
+            ?? CoachNarrativeSummary(
+                headline: "Training recap",
+                body: snapshot.fallbackSummary.isEmpty ? "No matching comparison stood out." : snapshot.fallbackSummary,
+                availabilityMode: .fallback
+            )
+    }
 
-        switch kind {
-        case .whatImproved:
-            if let signal = snapshot.topRisingSignals.first {
-                body = signal.summary
-            } else if snapshot.totalVolumeDelta > 0 {
-                body = "Total training volume is up \(formattedPercent(snapshot.totalVolumeDelta))% vs your recent baseline."
-            } else if snapshot.consistencyDelta > 0 {
-                body = consistencySentence(snapshot.consistencyDelta, positive: true)
-            } else if !snapshot.fallbackSummary.isEmpty {
-                body = snapshot.fallbackSummary
-            } else {
-                body = "This week stayed steady without a standout improvement signal yet."
-            }
-
-        case .whatChanged:
-            if !snapshot.fallbackSummary.isEmpty {
-                body = snapshot.fallbackSummary
-            } else if let signal = snapshot.topRisingSignals.first {
-                body = "\(workoutCountSentence(snapshot.completedWorkoutCount)) \(signal.summary)"
-            } else if let signal = snapshot.topWatchSignals.first {
-                body = "\(workoutCountSentence(snapshot.completedWorkoutCount)) \(signal.summary)"
-            } else {
-                body = "\(workoutCountSentence(snapshot.completedWorkoutCount)) \(volumeSentence(snapshot.totalVolumeDelta))"
-            }
-
-        case .whyFlat:
-            if let signal = snapshot.topWatchSignals.first {
-                body = signal.summary
-            } else if snapshot.totalVolumeDelta < 0 {
-                body = "Total training volume is down \(formattedPercent(abs(snapshot.totalVolumeDelta)))% vs your recent baseline."
-            } else if snapshot.consistencyDelta < 0 {
-                body = consistencySentence(abs(snapshot.consistencyDelta), positive: false)
-            } else if !snapshot.fallbackSummary.isEmpty {
-                body = snapshot.fallbackSummary
-            } else {
-                body = "There is not a clear drop-off signal in this snapshot yet."
-            }
+    private static nonisolated func observations(
+        for snapshot: WeeklyCoachInsightSnapshot,
+        kind: CoachFollowUpKind? = nil
+    ) -> [CoachNarrativeSummary] {
+        guard snapshot.fallbackSummary.isEmpty,
+              let averageWorkoutCount = snapshot.baselineAverageWorkoutCount else { return [] }
+        func observation(_ headline: String, _ body: String) -> CoachNarrativeSummary {
+            CoachNarrativeSummary(headline: headline, body: body, availabilityMode: .fallback)
         }
 
-        return CoachNarrativeSummary(
-            headline: followUpHeadline(for: kind, snapshot: snapshot),
-            body: body,
-            availabilityMode: .fallback
+        let rising = snapshot.topRisingSignals.map { observation("More work per session", $0.summary) }
+        let lighter = snapshot.topWatchSignals.map { observation("Less work per session", $0.summary) }
+        let volume = snapshot.totalVolumeDelta.map { change in
+            let amount = (abs(change) / 100).formatted(.percent.precision(.fractionLength(0...1)))
+            if change > 0 { return observation("Lifting volume", "You logged \(amount) more lifting volume than usual.") }
+            if change < 0 { return observation("Lifting volume", "You logged \(amount) less lifting volume than usual.") }
+            return observation("Lifting volume", "Your lifting volume matched your usual amount.")
+        }
+        let count = snapshot.completedWorkoutCount
+        let usual = averageWorkoutCount.formatted(.number.precision(.fractionLength(0...1)))
+        let frequency = observation(
+            "Training frequency",
+            count == 1
+                ? "You logged one strength workout. Your baseline averages \(usual) per 7-day period."
+                : "You logged \(count) strength workouts. Your baseline averages \(usual) per 7-day period."
         )
-    }
 
-    private func recapHeadline(for snapshot: WeeklyCoachInsightSnapshot) -> String {
-        if !snapshot.fallbackSummary.isEmpty {
-            return "Weekly Coach Recap"
-        }
-        if let risingSignal = snapshot.topRisingSignals.first {
-            return "\(risingSignal.exerciseName) Led The Week"
-        }
-        if let watchSignal = snapshot.topWatchSignals.first {
-            return "\(watchSignal.exerciseName) Needs Attention"
-        }
-        if snapshot.totalVolumeDelta > 0 {
-            return "Volume Moved Up"
-        }
-        if snapshot.totalVolumeDelta < 0 {
-            return "Volume Moved Down"
-        }
-        return "Weekly Coach Recap"
-    }
-
-    private func followUpHeadline(
-        for kind: CoachFollowUpKind,
-        snapshot: WeeklyCoachInsightSnapshot
-    ) -> String {
         switch kind {
         case .whatImproved:
-            return snapshot.topRisingSignals.first.map { "\($0.exerciseName) Improved" } ?? "What Improved"
-        case .whatChanged:
-            return "What Changed"
+            return rising + ((snapshot.totalVolumeDelta ?? 0) > 0 ? [volume].compactMap { $0 } : [])
         case .whyFlat:
-            return snapshot.topWatchSignals.first.map { "\($0.exerciseName) To Watch" } ?? "Why It Felt Flat"
+            return lighter + ((snapshot.totalVolumeDelta ?? 0) < 0 ? [volume].compactMap { $0 } : [])
+        case .whatChanged:
+            return [frequency] + [volume].compactMap { $0 } + rising.prefix(1) + lighter.prefix(1)
+        case nil:
+            return rising + [volume].compactMap { $0 } + [frequency] + lighter
         }
-    }
-
-    private func workoutCountSentence(_ count: Int) -> String {
-        if count == 1 {
-            return "You logged 1 workout this week."
-        }
-        return "You logged \(count) workouts this week."
-    }
-
-    private func consistencySentence(_ delta: Int, positive: Bool) -> String {
-        let sessionWord = delta == 1 ? "session" : "sessions"
-        if positive {
-            return "You trained \(delta) more \(sessionWord) than your recent baseline."
-        }
-        return "You trained \(delta) fewer \(sessionWord) than your recent baseline."
-    }
-
-    private func volumeSentence(_ delta: Double) -> String {
-        if delta > 0 {
-            return "Total training volume is up \(formattedPercent(delta))% vs your recent baseline."
-        }
-        if delta < 0 {
-            return "Total training volume is down \(formattedPercent(abs(delta)))% vs your recent baseline."
-        }
-        return "Total training volume matched your recent baseline."
-    }
-
-    private func formattedPercent(_ value: Double) -> String {
-        WGJFormatters.oneDecimalString(value)
     }
 
     private static nonisolated func defaultRecapGenerator(
         _ input: RecapGenerationInput
     ) async throws -> CoachNarrativeSummary? {
-        try await generateWithFoundationModels(
-            instructions: "You are WGJ's coach. Return a short headline and a concise body grounded only in the supplied weekly training snapshot.",
-            prompt: recapPrompt(for: input.snapshot)
+        try await chooseObservation(
+            question: "Which observation is most useful in a short training recap?",
+            options: observations(for: input.snapshot)
         )
     }
 
     private static nonisolated func defaultFollowUpGenerator(
         _ input: FollowUpGenerationInput
     ) async throws -> CoachNarrativeSummary? {
-        try await generateWithFoundationModels(
-            instructions: "You are WGJ's coach. Return a short headline and a concise body grounded only in the supplied weekly training snapshot and requested follow-up angle.",
-            prompt: followUpPrompt(for: input.kind, snapshot: input.snapshot)
-        )
-    }
-
-    private static nonisolated func recapPrompt(for snapshot: WeeklyCoachInsightSnapshot) -> String {
-        """
-        recap
-        workouts=\(snapshot.completedWorkoutCount)
-        volumeDelta=\(WGJFormatters.oneDecimalString(snapshot.totalVolumeDelta))
-        consistencyDelta=\(snapshot.consistencyDelta)
-        rising=\(snapshot.topRisingSignals.map(\.summary).joined(separator: " | "))
-        watch=\(snapshot.topWatchSignals.map(\.summary).joined(separator: " | "))
-        fallback=\(snapshot.fallbackSummary)
-        """
-    }
-
-    private static nonisolated func followUpPrompt(
-        for kind: CoachFollowUpKind,
-        snapshot: WeeklyCoachInsightSnapshot
-    ) -> String {
-        """
-        followUp=\(kind.rawValue)
-        workouts=\(snapshot.completedWorkoutCount)
-        volumeDelta=\(WGJFormatters.oneDecimalString(snapshot.totalVolumeDelta))
-        consistencyDelta=\(snapshot.consistencyDelta)
-        rising=\(snapshot.topRisingSignals.map(\.summary).joined(separator: " | "))
-        watch=\(snapshot.topWatchSignals.map(\.summary).joined(separator: " | "))
-        fallback=\(snapshot.fallbackSummary)
-        """
+        let question: String
+        switch input.kind {
+        case .whatImproved: question = "Where did I log more work?"
+        case .whyFlat: question = "Where did I log less work?"
+        case .whatChanged: question = "What changed compared with my usual training?"
+        }
+        return try await chooseObservation(question: question, options: observations(for: input.snapshot, kind: input.kind))
     }
 
     private static nonisolated func foundationModelsAvailable() -> Bool {
@@ -620,33 +501,28 @@ actor AppleCoachNarrativeService {
         return false
     }
 
-    private static nonisolated func generateWithFoundationModels(
-        instructions: String,
-        prompt: String
+    private static nonisolated func chooseObservation(
+        question: String,
+        options: [CoachNarrativeSummary]
     ) async throws -> CoachNarrativeSummary? {
-        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedPrompt.isEmpty else {
-            return nil
-        }
+        guard options.count > 1 else { return nil }
 
         #if canImport(FoundationModels)
         if #available(iOS 26.0, macOS 26.0, visionOS 26.0, *) {
-            guard foundationModelsAvailability() else {
-                return nil
-            }
-
+            guard foundationModelsAvailability() else { return nil }
             try Task.checkCancellation()
-            let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: instructions)
+            let candidates = options.enumerated().map { index, option in "\(index). \(option.body)" }.joined(separator: "\n")
+            let session = LanguageModelSession(
+                model: SystemLanguageModel.default,
+                instructions: "Choose one supplied observation that answers the question. Return its zero-based index. Prefer a specific exercise comparison for a recap when one clearly stands out. Exercise comparisons measure logged work, and cannot establish a change in strength."
+            )
             let response = try await session.respond(
-                to: trimmedPrompt,
-                generating: GeneratedCoachNarrative.self
+                to: "\(question)\n\(candidates)",
+                generating: GeneratedCoachSelection.self
             )
-
-            return CoachNarrativeSummary(
-                headline: response.content.headline,
-                body: response.content.body,
-                availabilityMode: .generated
-            )
+            guard options.indices.contains(response.content.index) else { return nil }
+            let selected = options[response.content.index]
+            return CoachNarrativeSummary(headline: selected.headline, body: selected.body, availabilityMode: .generated)
         }
         #endif
 
@@ -662,9 +538,8 @@ actor AppleCoachNarrativeService {
 
     @available(iOS 26.0, macOS 26.0, visionOS 26.0, *)
     @Generable
-    struct GeneratedCoachNarrative {
-        let headline: String
-        let body: String
+    struct GeneratedCoachSelection {
+        let index: Int
     }
     #endif
 }

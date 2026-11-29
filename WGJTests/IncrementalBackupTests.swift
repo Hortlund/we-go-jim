@@ -853,7 +853,7 @@ final class IncrementalBackupTests: XCTestCase {
         let old = BackupManifest(generation: UUID().uuidString, updatedAt: .now, chunks: references,
             previousGenerations: [], summary: try UserDataCloudBackupContentSummary.loadLocal(context: context))
         let store = MemoryArchiveStore()
-        try await store.saveArchive(old, chunkFiles: files, expectedGeneration: nil, expectedAccount: "account-a")
+        try await store.saveArchive(old, chunkFiles: files, expectedRemote: nil, expectedAccount: "account-a")
         try BackupLocalJournal.save(.init(account: "account-a", generation: old.generation, manifest: old), for: source)
         _ = try await UserDataCloudBackupService(localContainer: source, backupStore: store).exportCurrentBackup()
         let current = try await store.fetchManifest()
@@ -1211,10 +1211,136 @@ final class IncrementalBackupTests: XCTestCase {
         _ = try await UserDataCloudBackupService(localContainer: first, backupStore: store).exportCurrentBackup()
         let second = try makeContainer(workouts: 1)
         let service = UserDataCloudBackupService(localContainer: second, backupStore: store)
-        _ = try await service.exportCurrentBackup(replacingRemote: true)
+        let review = try await service.loadBackupReview()
+        XCTAssertEqual(review.local.completedWorkoutCount, 1)
+        XCTAssertEqual(review.remote?.contentSummary?.completedWorkoutCount, 3)
+        XCTAssertNil(review.backupRestriction)
+        _ = try await service.exportCurrentBackup(replacingRemote: true, reviewedBackup: review)
+        XCTAssertEqual(try ModelContext(second).fetchCount(FetchDescriptor<WorkoutSession>()), 1)
         let result = try await service.restoreLatestBackup(replacingLocalData: true, previousGeneration: true)
         XCTAssertNotNil(result)
         XCTAssertEqual(try ModelContext(second).fetchCount(FetchDescriptor<WorkoutSession>()), 3)
+    }
+
+    func testReviewedChoicesRejectAnICloudBackupThatChangedBeforeConfirmation() async throws {
+        let store = MemoryArchiveStore()
+        let source = try makeContainer(workouts: 2)
+        let sourceService = UserDataCloudBackupService(localContainer: source, backupStore: store)
+        _ = try await sourceService.exportCurrentBackup()
+        let device = try makeContainer(workouts: 1)
+        let service = UserDataCloudBackupService(localContainer: device, backupStore: store)
+        let review = try await service.loadBackupReview()
+
+        let context = ModelContext(source)
+        context.insert(WorkoutSession(name: "Saved later on the old iPhone", status: .completed, endedAt: .now))
+        try context.saveWithRecoveryProtection()
+        _ = try await sourceService.exportCurrentBackup()
+        let latest = try await store.fetchManifest()
+        do {
+            _ = try await service.exportCurrentBackup(replacingRemote: true, reviewedBackup: review)
+            XCTFail("Confirmed replacement must use the reviewed cloud backup")
+        } catch UserDataCloudBackupSafetyError.remoteChanged { }
+        do {
+            _ = try await service.restoreLatestBackup(replacingLocalData: true, reviewedBackup: review)
+            XCTFail("Confirmed restore must use the reviewed cloud backup")
+        } catch UserDataCloudBackupSafetyError.remoteChanged { }
+        let after = try await store.fetchManifest()
+        XCTAssertEqual(latest, after)
+        XCTAssertEqual(try ModelContext(device).fetchCount(FetchDescriptor<WorkoutSession>()), 1)
+        XCTAssertNil(try BackupLocalJournal.restoreRequest(for: device))
+    }
+
+    func testReviewedChoicesRejectAnICloudAccountChange() async throws {
+        let store = MemoryArchiveStore()
+        let source = try makeContainer(workouts: 2)
+        _ = try await UserDataCloudBackupService(localContainer: source, backupStore: store).exportCurrentBackup()
+        let device = try makeContainer(workouts: 1)
+        let service = UserDataCloudBackupService(localContainer: device, backupStore: store)
+        let review = try await service.loadBackupReview()
+
+        await store.changeAccount()
+        do {
+            _ = try await service.exportCurrentBackup(replacingRemote: true, reviewedBackup: review)
+            XCTFail("Confirmed replacement must use the reviewed iCloud account")
+        } catch UserDataCloudBackupSafetyError.accountChanged { }
+        do {
+            _ = try await service.restoreLatestBackup(replacingLocalData: true, reviewedBackup: review)
+            XCTFail("Confirmed restore must use the reviewed iCloud account")
+        } catch UserDataCloudBackupSafetyError.accountChanged { }
+        let publications = await store.publicationCount
+        XCTAssertEqual(publications, 1)
+        XCTAssertEqual(try ModelContext(device).fetchCount(FetchDescriptor<WorkoutSession>()), 1)
+        XCTAssertNil(try BackupLocalJournal.restoreRequest(for: device))
+    }
+
+    func testReviewedArchivePublicationRequiresTheLegacyCopyToStayUnchangedDuringUpload() async throws {
+        let earlier = UserDataCloudBackupRemoteMetadata(updatedAt: Date(timeIntervalSince1970: 1_000))
+        let newer = UserDataCloudBackupRemoteMetadata(updatedAt: Date(timeIntervalSince1970: 2_000))
+        for original in [nil, earlier] {
+            let store = MemoryArchiveStore()
+            await store.setLegacyMetadata(original)
+            let device = try makeContainer(workouts: 1)
+            let service = UserDataCloudBackupService(localContainer: device, backupStore: store)
+            let review = try await service.loadBackupReview()
+            XCTAssertEqual(review.remote, original)
+            await store.updateLegacyMetadataDuringUpload(to: newer)
+
+            do {
+                _ = try await service.exportCurrentBackup(replacingRemote: true, reviewedBackup: review)
+                XCTFail("A legacy write during the upload must prevent the first archive publication")
+            } catch UserDataCloudBackupSafetyError.remoteChanged { }
+            let head = try await store.fetchManifest()
+            let metadata = try await store.fetchBackupMetadata()
+            XCTAssertNil(head)
+            XCTAssertEqual(metadata, newer)
+
+            let refreshed = try await service.loadBackupReview()
+            _ = try await service.exportCurrentBackup(replacingRemote: true, reviewedBackup: refreshed)
+            let publications = await store.publicationCount
+            XCTAssertEqual(publications, 1)
+        }
+    }
+
+    func testReviewProtectsExistingICloudHistoryFromAnEmptyPhone() async throws {
+        let store = MemoryArchiveStore()
+        let source = try makeContainer(workouts: 2)
+        _ = try await UserDataCloudBackupService(localContainer: source, backupStore: store).exportCurrentBackup()
+        let device = try makeContainer(workouts: 0)
+        let service = UserDataCloudBackupService(localContainer: device, backupStore: store)
+        let review = try await service.loadBackupReview()
+        XCTAssertEqual(review.backupRestriction, .protectExistingBackup)
+        XCTAssertEqual(review.remote?.contentSummary?.completedWorkoutCount, 2)
+        _ = try await service.restoreLatestBackup(replacingLocalData: true, reviewedBackup: review)
+        XCTAssertEqual(try ModelContext(device).fetchCount(FetchDescriptor<WorkoutSession>()), 2)
+    }
+
+    func testStartupCheckFlagsAnUnrecognizedBackupAndRetainsReviewAfterAnOfflineCheck() async throws {
+        let store = MemoryArchiveStore()
+        let source = try makeContainer(workouts: 2)
+        let sourceService = UserDataCloudBackupService(localContainer: source, backupStore: store)
+        let snapshot = try await sourceService.exportCurrentBackup()
+        let device = try makeContainer(workouts: 1)
+        let state = AppRuntimeState.makeTestingInstance()
+
+        await CloudBackupStatusCheckScheduler.checkMetadata(isStartup: true, state: state, container: device) {
+            try await store.fetchBackupMetadata()
+        }
+        XCTAssertEqual(state.userDataSyncStatus.state, .needsReview)
+        XCTAssertTrue(state.needsCloudBackupReview)
+        XCTAssertEqual(state.cloudBackupUpdatedAt, snapshot.updatedAt)
+
+        await CloudBackupStatusCheckScheduler.checkMetadata(isStartup: false, state: state, container: device) {
+            throw CKError(.networkUnavailable)
+        }
+        XCTAssertTrue(state.needsCloudBackupReview)
+        state.recordSuccessfulCloudBackup(snapshot)
+        XCTAssertFalse(state.needsCloudBackupReview)
+
+        await CloudBackupStatusCheckScheduler.checkMetadata(isStartup: false, state: state, container: source) {
+            try await store.fetchBackupMetadata()
+        }
+        XCTAssertEqual(state.userDataSyncStatus.state, .checked)
+        XCTAssertFalse(state.needsCloudBackupReview)
     }
 
     func testPublicationAcknowledgmentCanRecoverAfterProcessExit() async throws {
@@ -1939,6 +2065,10 @@ private enum RestoreFixtureFailure: CaseIterable { case metadata, payload, compr
 
 private actor MemoryArchiveStore: IncrementalBackupStoring {
     private var current: BackupManifest?
+    private var legacyMetadata: UserDataCloudBackupRemoteMetadata?
+    private var legacyUpdateDuringUpload: UserDataCloudBackupRemoteMetadata?
+    func setLegacyMetadata(_ metadata: UserDataCloudBackupRemoteMetadata?) { legacyMetadata = metadata }
+    func updateLegacyMetadataDuringUpload(to metadata: UserDataCloudBackupRemoteMetadata) { legacyUpdateDuringUpload = metadata }
     private var generations: [String: BackupManifest] = [:]
     private var failCleanup = false
     private var cleanupStarted: XCTestExpectation?
@@ -2036,12 +2166,20 @@ private actor MemoryArchiveStore: IncrementalBackupStoring {
     }
     func failNextPublication() { failPublication = true }
     func fetchManifest() async throws -> BackupManifest? { current }
-    func saveArchive(_ manifest: BackupManifest, chunkFiles: [String: URL], expectedGeneration: String?, expectedAccount: String) async throws {
+    func saveArchive(
+        _ manifest: BackupManifest, chunkFiles: [String: URL],
+        expectedRemote: UserDataCloudBackupRemoteMetadata?, expectedAccount: String
+    ) async throws {
         guard account == expectedAccount else { throw UserDataCloudBackupSafetyError.accountChanged }
-        guard expectedGeneration == current?.generation else { throw UserDataCloudBackupSafetyError.remoteChanged }
+        guard expectedRemote?.generation == current?.generation else { throw UserDataCloudBackupSafetyError.remoteChanged }
         lastUploadedChunkCount = chunkFiles.count
         for (name, url) in chunkFiles { chunks[name] = try Data(contentsOf: url) }
         if failPublication { failPublication = false; throw ArchiveTestError.publication }
+        if let legacyUpdateDuringUpload {
+            legacyMetadata = legacyUpdateDuringUpload
+            self.legacyUpdateDuringUpload = nil
+        }
+        try await CloudKitUserDataCloudBackupStore.checkLegacyPredecessor(expectedRemote) { self.legacyMetadata }
         current = manifest
         generations[manifest.generation] = manifest
         publicationCount += 1
@@ -2051,7 +2189,7 @@ private actor MemoryArchiveStore: IncrementalBackupStoring {
             restoreFailure = nil
             return try JSONDecoder().decode(UserDataCloudBackupRemoteMetadata.self, from: Data("{}".utf8))
         }
-        return current.map { .init(updatedAt: $0.updatedAt, contentSummary: $0.summary, generation: $0.generation) }
+        return current.map { .init(updatedAt: $0.updatedAt, contentSummary: $0.summary, generation: $0.generation) } ?? legacyMetadata
     }
     func fetchBackup() async throws -> UserDataCloudBackupRemoteRecord? {
         if let downloadStarted {

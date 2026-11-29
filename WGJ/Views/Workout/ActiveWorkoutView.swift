@@ -14,6 +14,7 @@ struct ActiveWorkoutView: View {
     @Environment(ActiveWorkoutCoordinator.self) private var activeWorkoutCoordinator
     @Environment(RestTimerState.self) private var restTimerState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
 
     private let sessionID: UUID
@@ -34,7 +35,8 @@ struct ActiveWorkoutView: View {
     @State private var catalogMatchesByUUID: [String: TrainingGuidanceCatalogSnapshot] = [:]
     @State private var loadedExerciseStateStamp: ActiveWorkoutExerciseInteractionStamp?
     @State private var exerciseHydrationInvalidation = 0
-    @State private var deferredHydrationTask: Task<Void, Never>?
+    @State private var previousPerformanceTask: Task<Void, Never>?
+    @State private var componentRotationTasks: [UUID: Task<Void, Never>] = [:]
     @State private var foregroundNonCriticalInteractionWorkTask: Task<Void, Never>?
     @State private var pendingTemplateUpdatePreviewTask: Task<Void, Never>?
     @State private var cardStateController = ActiveWorkoutExerciseCardStateController()
@@ -55,6 +57,7 @@ struct ActiveWorkoutView: View {
     @State private var isCancelArmed = false
     @State private var isEndingSession = false
     @State private var completedSessionID: UUID?
+    @State private var nextScheduledWorkoutName: String?
     @State private var showingSaveTemplateSheet = false
     @State private var pendingCompletionAfterSaveTemplateSheet = false
     @State private var pendingCompletionAfterTemplateReviewSheet = false
@@ -87,13 +90,14 @@ struct ActiveWorkoutView: View {
     @State private var keyboardDismissToken = ActiveWorkoutKeyboardDismissToken()
     @State private var isKeyboardVisible = false
     @State private var keyboardContainerFrame = CGRect.zero
-    @State private var isMetricInputFocused = false
-    @State private var focusedMetricInputExerciseID: UUID?
+    @State private var focusedMetricInput: (exerciseID: UUID, target: WorkoutMetricScrollTarget)?
     @State private var keyboardDismissTargetExerciseID: UUID?
 
     private let cancelSectionFocusSpacerHeight: CGFloat = 160
     private let cancelSectionDockClearanceHeight: CGFloat = 96
     private let cancelSectionScrollTarget = ActiveWorkoutScrollTarget.cancelSection
+
+    private var isMetricInputFocused: Bool { focusedMetricInput != nil }
 
     private var persistenceBackgroundStore: AppBackgroundStore {
         appBackgroundStore ?? AppBackgroundStore(container: modelContext.container)
@@ -103,19 +107,39 @@ struct ActiveWorkoutView: View {
         self.sessionID = sessionID
     }
 
+    private var workoutScrollView: some View {
+        ScrollViewReader { proxy in
+            let scrollView = ScrollView {
+                // A non-lazy stack keeps the scroll position stable as set rows change height.
+                activeWorkoutScrollContent
+                    .scrollTargetLayout()
+                    .padding(16)
+            }
+            .accessibilityIdentifier("active-workout-scroll-view")
+            if #available(iOS 27.1, *) {
+                scrollView.onHingeChange { oldContext, newContext in
+                    guard oldContext.hinge?.status != newContext.hinge?.status,
+                          let target = focusedMetricInput?.target else { return }
+                    // The keyboard can stay up when the viewport changes across a fold.
+                    Task { @MainActor in
+                        await Task.yield()
+                        guard focusedMetricInput?.target == target else { return }
+                        proxy.scrollTo(target, anchor: .center)
+                    }
+                }
+            } else {
+                scrollView
+            }
+        }
+    }
+
     var body: some View {
         Group {
             Group {
                 if let activityID = standaloneCardioActivityID {
                     standaloneCardioView(activityID: activityID)
                 } else {
-                    ScrollView {
-                        // Exercise cards can change height aggressively as set rows update, and a
-                        // non-lazy stack keeps the scroll position stable during active logging.
-                        activeWorkoutScrollContent
-                        .scrollTargetLayout()
-                        .padding(16)
-                    }
+                    workoutScrollView
                 }
             }
             .scrollPosition($scrollPosition)
@@ -323,8 +347,6 @@ struct ActiveWorkoutView: View {
             .onChange(of: isMetricInputFocused) { _, isFocused in
                 guard !isFocused else { return }
                 flushBatchedRenderProjectionIfNeeded()
-                guard canRunNonCriticalInteractionWork else { return }
-                scheduleForegroundNonCriticalInteractionWorkResume()
             }
             .wgjTrackContainerFrame($keyboardContainerFrame)
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notification in
@@ -348,8 +370,7 @@ struct ActiveWorkoutView: View {
                 cardioConfirmation = nil
                 pendingFinishedCardioID = nil
                 pendingFinishedCardioResult = nil
-                deferredHydrationTask?.cancel()
-                deferredHydrationTask = nil
+                cancelExerciseHistoryReads()
                 foregroundNonCriticalInteractionWorkTask?.cancel()
                 foregroundNonCriticalInteractionWorkTask = nil
                 pendingTemplateUpdatePreviewTask?.cancel()
@@ -670,21 +691,42 @@ struct ActiveWorkoutView: View {
         }
     }
 
+    @ViewBuilder
     private var finishToolbarButton: some View {
-        Button("Finish") {
+        let button = Button("Finish") {
             presentFinishConfirmation()
         }
         .disabled(isEndingSession || session == nil || !hasWorkoutContent)
         .accessibilityIdentifier("active-workout-finish-button")
-        .popover(isPresented: $showingFinishConfirmation, attachmentAnchor: .point(.bottom), arrowEdge: .top) {
-            if let content = finishSummaryModel.content {
-                ActiveWorkoutFinishPopover(
-                    content: content,
-                    onFinish: confirmFinishWorkout,
-                    onCancel: { showingFinishConfirmation = false }
-                )
-                .presentationCompactAdaptation(.popover)
+
+        if dynamicTypeSize.isAccessibilitySize {
+            button.sheet(isPresented: $showingFinishConfirmation, onDismiss: finishConfirmationDidDismiss) {
+                ScrollView {
+                    finishConfirmationContent
+                        .frame(maxWidth: 560, alignment: .leading)
+                        .frame(maxWidth: .infinity)
+                }
+                .accessibilityIdentifier("active-workout-finish-confirmation-sheet")
+                .safeAreaPadding(.top, 16)
+                .wgjSheetSurface()
             }
+        } else {
+            button.popover(isPresented: $showingFinishConfirmation, attachmentAnchor: .point(.bottom), arrowEdge: .top) {
+                finishConfirmationContent
+                    .frame(width: 320, alignment: .leading)
+                    .presentationCompactAdaptation(.popover)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var finishConfirmationContent: some View {
+        if let content = finishSummaryModel.content {
+            ActiveWorkoutFinishConfirmationView(
+                content: content,
+                onFinish: confirmFinishWorkout,
+                onCancel: { showingFinishConfirmation = false }
+            )
         }
     }
 
@@ -844,7 +886,8 @@ struct ActiveWorkoutView: View {
                     onExpandedChanged: { isExpanded in
                         cardStateController.setExpanded(isExpanded, for: exerciseID)
                         if isExpanded {
-                            scheduleExpandedExerciseHydrationIfNeeded()
+                            schedulePreviousPerformanceIfNeeded()
+                            scheduleComponentRotationIfNeeded(for: exercise)
                         }
                     },
                     onSetCompletionChange: { setID, setLabel, restSeconds, isCompleted in
@@ -892,8 +935,8 @@ struct ActiveWorkoutView: View {
                     },
                     flushCoordinator: rowFlushCoordinator,
                     keyboardDismissToken: keyboardDismissToken,
-                    onInputFocusChange: { isFocused in
-                        handleMetricInputFocusChange(isFocused, exerciseID: exerciseID)
+                    onInputFocusChange: { target in
+                        handleMetricInputFocusChange(target, exerciseID: exerciseID)
                     }
                 )
                 .equatable()
@@ -1258,9 +1301,11 @@ struct ActiveWorkoutView: View {
         discardRemovedExerciseState(keeping: Set(sessionExercises.map(\.id)))
         let currentStamp = exerciseHydrationStamp
         let changedExerciseIDs = currentStamp.changedExerciseIDs(comparedTo: loadedExerciseStateStamp)
-        guard !changedExerciseIDs.isEmpty else { return }
-        deferredHydrationTask?.cancel()
-        deferredHydrationTask = nil
+        guard !changedExerciseIDs.isEmpty else {
+            scheduleExerciseHistoryIfNeeded()
+            return
+        }
+        cancelComponentRotationReads()
 
         var exerciseIDsToLoad = changedExerciseIDs
         if let preparedSnapshot = activeWorkoutPresentationState.preparedFirstRenderSnapshot(for: sessionID) {
@@ -1323,11 +1368,7 @@ struct ActiveWorkoutView: View {
         loadedExerciseStateStamp = currentStamp
         await Task.yield()
         guard !Task.isCancelled, currentStamp == exerciseHydrationStamp else { return }
-        let draftState = draftStateStore.snapshot()
-        scheduleDeferredHydration(
-            for: currentStamp,
-            draftsByExerciseID: draftState.draftsByExerciseID
-        )
+        scheduleExerciseHistoryIfNeeded()
     }
 
     @MainActor
@@ -1368,103 +1409,111 @@ struct ActiveWorkoutView: View {
     }
 
     @MainActor
-    private func scheduleDeferredHydration(
-        for stamp: ActiveWorkoutExerciseInteractionStamp,
-        draftsByExerciseID: [UUID: [WorkoutSessionSetDraft]]
-    ) {
-        guard canRunNonCriticalInteractionWork else {
-            deferredHydrationTask?.cancel()
-            deferredHydrationTask = nil
-            return
+    private func schedulePreviousPerformanceIfNeeded() {
+        guard previousPerformanceTask == nil, let session,
+              let stamp = loadedExerciseStateStamp, canApplyExerciseHistory(for: stamp) else { return }
+        let requests = sessionExercises.compactMap { exercise -> WorkoutPreviousPerformanceRequest? in
+            guard resolvedPreviousPerformanceResolution(for: exercise.id).isLoading else { return nil }
+            return .init(id: exercise.id, catalogExerciseUUID: exercise.catalogExerciseUUID,
+                         templateExerciseID: exercise.templateExerciseID, drafts: resolvedDrafts(for: exercise))
         }
+        guard !requests.isEmpty else { return }
 
-        let allExerciseIDs = Set(sessionExercises.map(\.id))
-        let expandedExerciseIDs = allExerciseIDs.filter { cardStateController.isExpanded(for: $0) }
-        let previousExerciseIDs = allExerciseIDs.filter { exerciseID in
-            guard let resolution = previousResolutionByExerciseID[exerciseID] else { return true }
-            return resolution.isLoading
-        }
-        let componentExerciseIDs = expandedExerciseIDs.filter { componentResolutionByExerciseID[$0] == nil }
-        let hydrationExerciseIDs = previousExerciseIDs.union(componentExerciseIDs)
-        guard let hydrationSession = currentRuntimeSnapshot() else { return }
-
-        guard !hydrationExerciseIDs.isEmpty else {
-            deferredHydrationTask?.cancel()
-            deferredHydrationTask = nil
-            return
-        }
-
-        deferredHydrationTask?.cancel()
+        let batch = ActiveWorkoutPreviousPerformanceBatch(session: session, requests: requests)
         let hydrationDelay = previousPerformanceHydrationDelay
-        let backgroundStore = persistenceBackgroundStore
-        let hydrationWorker = ActiveWorkoutDeferredHydrationWorker()
-        deferredHydrationTask = Task.detached(priority: .userInitiated) {
-            guard await runDeferredHydrationIfStillAllowed(stamp: stamp) else { return }
-
-            let loadedHydration: ActiveWorkoutDeferredHydrationResult
+        let container = modelContext.container
+        previousPerformanceTask = Task.detached(priority: .utility) {
             do {
-                loadedHydration = try await hydrationWorker.loadAfterDelay(
-                    hydrationDelay,
-                    backgroundStore: backgroundStore,
-                    session: hydrationSession,
-                    exerciseIDs: hydrationExerciseIDs,
-                    draftsByExerciseID: draftsByExerciseID
-                )
+                try await Task.sleep(for: hydrationDelay)
+                let resolutions = try ActiveWorkoutPreviousPerformanceLoader.load(container: container, batch: batch)
+                await applyPreviousPerformance(resolutions, for: batch)
             } catch {
-                guard !Task.isCancelled else { return }
-                await applyDeferredHydrationFailureIfStillAllowed(error, stamp: stamp)
-                return
+                await handlePreviousPerformanceFailure(error)
             }
-
-            guard !Task.isCancelled else { return }
-            await applyDeferredHydrationIfStillAllowed(
-                loadedHydration,
-                stamp: stamp,
-                previousExerciseIDs: previousExerciseIDs,
-                componentExerciseIDs: componentExerciseIDs
-            )
         }
     }
 
     @MainActor
-    private func runDeferredHydrationIfStillAllowed(stamp: ActiveWorkoutExerciseInteractionStamp) -> Bool {
-        loadedExerciseStateStamp == stamp && canRunNonCriticalInteractionWork
-    }
-
-    @MainActor
-    private func applyDeferredHydrationFailureIfStillAllowed(
-        _ error: Error,
-        stamp: ActiveWorkoutExerciseInteractionStamp
-    ) {
-        guard loadedExerciseStateStamp == stamp else { return }
-        showError(error)
-        deferredHydrationTask = nil
-    }
-
-    @MainActor
-    private func applyDeferredHydrationIfStillAllowed(
-        _ loadedHydration: ActiveWorkoutDeferredHydrationResult,
-        stamp: ActiveWorkoutExerciseInteractionStamp,
-        previousExerciseIDs: Set<UUID>,
-        componentExerciseIDs: Set<UUID>
-    ) {
-        guard loadedExerciseStateStamp == stamp,
-              canRunNonCriticalInteractionWork
+    private func scheduleComponentRotationIfNeeded(for exercise: ActiveWorkoutRuntimeExercise) {
+        let exerciseID = exercise.id
+        guard exercise.components.count > 1, componentResolutionByExerciseID[exerciseID] == nil,
+              componentRotationTasks[exerciseID] == nil,
+              let stamp = loadedExerciseStateStamp, canApplyExerciseHistory(for: stamp),
+              let session, let templateID = session.templateID, let templateExerciseID = exercise.templateExerciseID
         else { return }
 
-        previousResolutionByExerciseID.merge(
-            loadedHydration.previousResolutionByExerciseID.filter { previousExerciseIDs.contains($0.key) }
-        ) { _, new in new }
-        let previousSetSnapshotsByExerciseID = loadedHydration.previousResolutionByExerciseID
-            .filter { previousExerciseIDs.contains($0.key) }
-            .mapValues(\.previousBySetIndex)
-        if !previousSetSnapshotsByExerciseID.isEmpty {
-            _ = activeWorkoutCoordinator.send(.cachePreviousPerformance(previousSetSnapshotsByExerciseID))
+        let store = persistenceBackgroundStore
+        componentRotationTasks[exerciseID] = Task {
+            do {
+                let resolution = try await store.performRead("active-workout.component-rotation") { context in
+                    try TemplateExerciseComponentRotationResolver(modelContext: context).resolution(
+                        templateID: templateID, templateExerciseID: templateExerciseID,
+                        components: exercise.components.map(ExerciseComponentSnapshot.init(model:)),
+                        before: session.startedAt, selectedCatalogExerciseUUID: exercise.catalogExerciseUUID,
+                        excludingSessionID: session.id
+                    )
+                }
+                guard !Task.isCancelled else { return }
+                componentRotationTasks[exerciseID] = nil
+                guard canApplyExerciseHistory(for: stamp) else { return }
+                componentResolutionByExerciseID[exerciseID] = resolution
+            } catch {
+                guard !Task.isCancelled else { return }
+                componentRotationTasks[exerciseID] = nil
+                guard canApplyExerciseHistory(for: stamp) else { return }
+                Self.logger.error("Couldn't load exercise rotation: \(String(describing: error), privacy: .private)")
+            }
         }
-        componentResolutionByExerciseID.merge(
-            loadedHydration.componentResolutionByExerciseID.filter { componentExerciseIDs.contains($0.key) }
-        ) { _, new in new }
-        deferredHydrationTask = nil
+    }
+
+    @MainActor
+    private func cancelExerciseHistoryReads() {
+        previousPerformanceTask?.cancel()
+        previousPerformanceTask = nil
+        cancelComponentRotationReads()
+    }
+
+    @MainActor
+    private func cancelComponentRotationReads() {
+        for task in componentRotationTasks.values { task.cancel() }
+        componentRotationTasks.removeAll()
+    }
+
+    private func canApplyExerciseHistory(for stamp: ActiveWorkoutExerciseInteractionStamp) -> Bool {
+        canHydrateExerciseHistory && loadedExerciseStateStamp == stamp && exerciseHydrationStamp == stamp
+    }
+
+    @MainActor
+    private func handlePreviousPerformanceFailure(_ error: Error) {
+        guard !Task.isCancelled else { return }
+        previousPerformanceTask = nil
+        guard canHydrateExerciseHistory else { return }
+        Self.logger.error("Couldn't load workout history: \(String(describing: error), privacy: .private)")
+    }
+
+    @MainActor
+    private func applyPreviousPerformance(
+        _ resolutions: [UUID: WorkoutPreviousPerformanceResolution],
+        for batch: ActiveWorkoutPreviousPerformanceBatch
+    ) {
+        guard !Task.isCancelled else { return }
+        previousPerformanceTask = nil
+        guard canHydrateExerciseHistory, let session,
+              let coordinatorSession = activeWorkoutCoordinator.storedSnapshot?.session else { return }
+
+        let currentResults = batch.matchingResolutions(resolutions, in: coordinatorSession)
+        let applicable = batch.matchingResolutions(currentResults, in: session)
+        previousResolutionByExerciseID.merge(applicable) { _, new in new }
+        if !applicable.isEmpty {
+            var previousSetsByExerciseID: [UUID: [Int: WorkoutPreviousSetSnapshot]] = [:]
+            for exercise in sessionExercises {
+                guard let resolution = applicable[exercise.id] else { continue }
+                previousSetsByExerciseID[exercise.id] = resolution.remapped(to: resolvedDrafts(for: exercise)).previousBySetIndex
+            }
+            _ = activeWorkoutCoordinator.send(.cachePreviousPerformance(previousSetsByExerciseID))
+        }
+        // Any added or replaced rows still need a lookup. Accepted results stay available.
+        schedulePreviousPerformanceIfNeeded()
     }
 
     @MainActor
@@ -1488,6 +1537,7 @@ struct ActiveWorkoutView: View {
         isCancelArmed = false
         isEndingSession = true
         completedSessionID = result.completedSessionID
+        nextScheduledWorkoutName = result.nextScheduledWorkoutName
         restTimerState.clearRestTimer()
 
         guard !pendingCompletionAfterSaveTemplateSheet else { return }
@@ -1520,13 +1570,11 @@ struct ActiveWorkoutView: View {
 
 
     @MainActor
-    private func scheduleExpandedExerciseHydrationIfNeeded() {
-        guard let loadedExerciseStateStamp else { return }
-        let draftState = draftStateStore.snapshot()
-        scheduleDeferredHydration(
-            for: loadedExerciseStateStamp,
-            draftsByExerciseID: draftState.draftsByExerciseID
-        )
+    private func scheduleExerciseHistoryIfNeeded() {
+        schedulePreviousPerformanceIfNeeded()
+        for exercise in sessionExercises where cardStateController.isExpanded(for: exercise.id) {
+            scheduleComponentRotationIfNeeded(for: exercise)
+        }
     }
 
     private func handlePickedExercise(_ item: ExerciseCatalogSelection, target: ActiveWorkoutPickerTarget) -> ExercisePickerSelectionResult {
@@ -2234,7 +2282,9 @@ struct ActiveWorkoutView: View {
     private func advanceSuperset(to step: WorkoutSupersetProgression.Step) {
         dismissKeyboard()
         cardStateController.setExpanded(true, for: step.exerciseID)
-        scheduleExpandedExerciseHydrationIfNeeded()
+        if let exercise = sessionExercises.first(where: { $0.id == step.exerciseID }) {
+            scheduleComponentRotationIfNeeded(for: exercise)
+        }
         // Wait for expansion/collapse layout before targeting the specific round's set.
         Task { @MainActor in
             await Task.yield()
@@ -2307,11 +2357,9 @@ struct ActiveWorkoutView: View {
         !drafts.isEmpty && drafts.allSatisfy(\.isCycleCompleted)
     }
 
-    private var canRunNonCriticalInteractionWork: Bool {
-        canMutateActiveSession && ActiveWorkoutInteractionWorkPolicy.shouldRunNonCriticalInteractionWork(
-            scenePhase: scenePhase,
-            isMetricInputFocused: isMetricInputFocused
-        )
+    private var canHydrateExerciseHistory: Bool {
+        canMutateActiveSession && activeWorkoutPresentationState.isActiveWorkoutPresented
+            && ActiveWorkoutInteractionWorkPolicy.shouldRunNonCriticalInteractionWork(scenePhase: scenePhase)
     }
 
     private var canMutateActiveSession: Bool {
@@ -2370,13 +2418,13 @@ struct ActiveWorkoutView: View {
     }
 
     private func saveExerciseSettings(_ draft: ActiveWorkoutExerciseSettingsDraft) {
-        guard sessionExercises.contains(where: { $0.id == draft.exerciseID }) else {
+        guard let exercise = sessionExercises.first(where: { $0.id == draft.exerciseID }) else {
             showError(WorkoutSessionRepositoryError.sessionExerciseNotFound)
             return
         }
 
-        let minReps = parsedRepValue(from: draft.minRepsText)
-        let maxReps = parsedRepValue(from: draft.maxRepsText)
+        let minReps = LocalizedFiniteNumberParser.optionalWholeNumber(draft.minRepsText, fallback: exercise.targetRepMin)
+        let maxReps = LocalizedFiniteNumberParser.optionalWholeNumber(draft.maxRepsText, fallback: exercise.targetRepMax)
         let normalizedRest = max(0, min(3600, draft.restSeconds))
 
         updateRuntimeSession { session in
@@ -2400,6 +2448,13 @@ struct ActiveWorkoutView: View {
         guard let component = componentResolutionByExerciseID[exerciseID]?.availableComponents.first(where: { $0.id == componentID }) else {
             return
         }
+        exerciseComponentPickerDraft = nil
+        guard let exercise = sessionExercises.first(where: { $0.id == exerciseID }),
+              exercise.catalogExerciseUUID != component.catalogExerciseUUID else {
+            return
+        }
+        previousResolutionByExerciseID[exerciseID] = nil
+        componentResolutionByExerciseID[exerciseID] = nil
         updateRuntimeSession { session in
             guard let index = session.exercises.firstIndex(where: { $0.id == exerciseID }) else { return }
             session.exercises[index].catalogExerciseUUID = component.catalogExerciseUUID
@@ -2408,7 +2463,6 @@ struct ActiveWorkoutView: View {
             session.exercises[index].muscleSummarySnapshot = component.muscleSummarySnapshot
             session.exercises[index].updatedAt = .now
         }
-        exerciseComponentPickerDraft = nil
         loadedExerciseStateStamp = nil
         exerciseHydrationInvalidation += 1
         persistCommittedUserEditSnapshot()
@@ -2556,13 +2610,17 @@ struct ActiveWorkoutView: View {
         exerciseComponentPickerDraft = nil
         pendingTemplateUpdatePreview = nil
         let completionSessionID = completedSessionID ?? sessionID
-        workoutCompletionPresentationState.queueAfterActiveWorkoutDismiss(sessionID: completionSessionID)
+        workoutCompletionPresentationState.queueAfterActiveWorkoutDismiss(
+            sessionID: completionSessionID,
+            nextScheduledWorkoutName: nextScheduledWorkoutName
+        )
         activeWorkoutPresentationState.clearActiveWorkout(restTimerState: restTimerState)
     }
 
     private func minimizeWorkout() {
         guard canMutateActiveSession else { return }
         isCancelArmed = false
+        cancelExerciseHistoryReads()
         stageMinimizedRuntimeState()
         dismissKeyboard()
         collapseActiveWorkout()
@@ -2613,7 +2671,7 @@ struct ActiveWorkoutView: View {
     private func minimizedScrollRestoreTarget() -> ActiveWorkoutScrollTarget? {
         let validExerciseIDs = Set(sessionExercises.map(\.id))
         return ActiveWorkoutScrollRestorePolicy.target(
-            focusedExerciseID: focusedMetricInputExerciseID.flatMap { validExerciseIDs.contains($0) ? $0 : nil },
+            focusedExerciseID: focusedMetricInput.flatMap { validExerciseIDs.contains($0.exerciseID) ? $0.exerciseID : nil },
             keyboardExerciseID: keyboardDismissTargetExerciseID.flatMap { validExerciseIDs.contains($0) ? $0 : nil },
             trackedTarget: scrollPositionTracker.currentTarget,
             expandedExerciseIDs: cardStateController.expandedExerciseIDs(),
@@ -2671,12 +2729,18 @@ struct ActiveWorkoutView: View {
             isCancelArmed = false
             guard !isEndingSession else { return }
             isEndingSession = true
+            cancelNonCriticalInteractionWorkForSceneTransition()
             rowFlushCoordinator.flushAll()
-            restTimerState.clearRestTimer()
-            activeWorkoutPresentationState.clearActiveWorkout(restTimerState: restTimerState)
-            dismiss()
-
-            await activeWorkoutCoordinator.discard()
+            do {
+                try await activeWorkoutCoordinator.discard()
+                guard activeWorkoutPresentationState.activeSessionID == sessionID else { return }
+                activeWorkoutPresentationState.clearActiveWorkout(restTimerState: restTimerState)
+                dismiss()
+            } catch {
+                isEndingSession = false
+                scheduleForegroundNonCriticalInteractionWorkResume()
+                showError(error)
+            }
         }
     }
 
@@ -2702,11 +2766,6 @@ struct ActiveWorkoutView: View {
         return String(format: "%d:%02d", mins, secs)
     }
 
-    private func parsedRepValue(from text: String) -> Int? {
-        let cleaned = text.filter(\.isNumber)
-        return cleaned.isEmpty ? nil : Int(cleaned)
-    }
-
     private func applyTemplateUpdate(_ preview: WorkoutTemplateSyncPreview) {
         let backgroundStore = persistenceBackgroundStore
         Task.detached(priority: .utility) {
@@ -2730,8 +2789,8 @@ struct ActiveWorkoutView: View {
     }
 
     private func dismissKeyboard() {
-        if let focusedMetricInputExerciseID {
-            keyboardDismissTargetExerciseID = focusedMetricInputExerciseID
+        if let focusedMetricInput {
+            keyboardDismissTargetExerciseID = focusedMetricInput.exerciseID
         }
 
         keyboardDismissToken.requestDismiss()
@@ -2741,24 +2800,22 @@ struct ActiveWorkoutView: View {
         }
     }
 
-    private func handleMetricInputFocusChange(_ isFocused: Bool, exerciseID: UUID) {
-        if isFocused {
+    private func handleMetricInputFocusChange(_ target: WorkoutMetricScrollTarget?, exerciseID: UUID) {
+        if let target {
             // Drop the stale pre-keyboard anchor before suspending tracking so it
             // cannot snap the scroll view back when the keyboard later dismisses.
             scrollPositionTracker.currentTarget = nil
-            isMetricInputFocused = true
-            focusedMetricInputExerciseID = exerciseID
+            focusedMetricInput = (exerciseID, target)
             keyboardDismissTargetExerciseID = nil
             return
         }
 
-        if focusedMetricInputExerciseID == exerciseID {
-            focusedMetricInputExerciseID = nil
+        if focusedMetricInput?.exerciseID == exerciseID {
+            focusedMetricInput = nil
         }
         if keyboardDismissTargetExerciseID == exerciseID {
             keyboardDismissTargetExerciseID = nil
         }
-        isMetricInputFocused = focusedMetricInputExerciseID != nil
     }
 
     private var exerciseReorderItems: [ExerciseReorderListItem] {
@@ -2814,10 +2871,14 @@ struct ActiveWorkoutView: View {
 
     @MainActor
     private func handleFinishConfirmationChange(from oldValue: Bool, to newValue: Bool) {
-        if oldValue, !newValue {
-            finishSummaryModel.dismiss()
-        }
-        guard oldValue, !newValue, pendingFinishAfterConfirmation else { return }
+        guard oldValue, !newValue, !dynamicTypeSize.isAccessibilitySize else { return }
+        finishConfirmationDidDismiss()
+    }
+
+    @MainActor
+    private func finishConfirmationDidDismiss() {
+        finishSummaryModel.dismiss()
+        guard pendingFinishAfterConfirmation else { return }
         pendingFinishAfterConfirmation = false
 
         Task { @MainActor in
@@ -2877,53 +2938,6 @@ struct ActiveWorkoutView: View {
             restsByExerciseID: loadedRests,
             notesByExerciseID: loadedNotes,
             catalogMatchesByUUID: catalogByUUID
-        )
-    }
-
-    nonisolated fileprivate static func loadDeferredHydrationResult(
-        modelContext: ModelContext,
-        session: ActiveWorkoutRuntimeSession,
-        exerciseIDs: Set<UUID>,
-        draftsByExerciseID: [UUID: [WorkoutSessionSetDraft]]
-    ) throws -> ActiveWorkoutDeferredHydrationResult {
-        guard !exerciseIDs.isEmpty else {
-            return ActiveWorkoutDeferredHydrationResult(
-                previousResolutionByExerciseID: [:],
-                componentResolutionByExerciseID: [:]
-            )
-        }
-
-        let targetExercises = session.exercises.filter { exerciseIDs.contains($0.id) }
-        let previousResolutions = try WorkoutPreviousPerformanceLookup(modelContext: modelContext).load(
-            requests: targetExercises.map { .init(id: $0.id, catalogExerciseUUID: $0.catalogExerciseUUID,
-                templateExerciseID: $0.templateExerciseID, drafts: draftsByExerciseID[$0.id] ?? $0.setDrafts) },
-            templateID: session.templateID, before: session.startedAt, excludingSessionID: session.id
-        )
-
-        var previousResolutionByExerciseID: [UUID: WorkoutPreviousPerformanceResolution] = [:]
-        var componentResolutionByExerciseID: [UUID: ExerciseComponentRotationResolution] = [:]
-        let componentResolver = TemplateExerciseComponentRotationResolver(modelContext: modelContext)
-
-        for exercise in targetExercises {
-            previousResolutionByExerciseID[exercise.id] = previousResolutions[exercise.id] ?? .resolved([:])
-
-            if let templateID = session.templateID,
-               let templateExerciseID = exercise.templateExerciseID,
-               let resolution = try? componentResolver.resolution(
-                    templateID: templateID,
-                    templateExerciseID: templateExerciseID,
-                    components: exercise.components.map(ExerciseComponentSnapshot.init(model:)),
-                    before: session.startedAt,
-                    selectedCatalogExerciseUUID: exercise.catalogExerciseUUID,
-                    excludingSessionID: session.id
-               ) {
-                componentResolutionByExerciseID[exercise.id] = resolution
-            }
-        }
-
-        return ActiveWorkoutDeferredHydrationResult(
-            previousResolutionByExerciseID: previousResolutionByExerciseID,
-            componentResolutionByExerciseID: componentResolutionByExerciseID
         )
     }
 
@@ -3097,8 +3111,7 @@ struct ActiveWorkoutView: View {
         if ActiveWorkoutKeyboardChromePolicy.shouldResetKeyboardState(scenePhase: newPhase) {
             dismissKeyboard()
             isKeyboardVisible = false
-            isMetricInputFocused = false
-            focusedMetricInputExerciseID = nil
+            focusedMetricInput = nil
         }
 
         if ActiveWorkoutInteractionWorkPolicy.shouldCancelNonCriticalInteractionWork(scenePhase: newPhase) {
@@ -3137,15 +3150,14 @@ struct ActiveWorkoutView: View {
 
     @MainActor
     private func cancelNonCriticalInteractionWorkForSceneTransition() {
-        deferredHydrationTask?.cancel()
-        deferredHydrationTask = nil
+        cancelExerciseHistoryReads()
         foregroundNonCriticalInteractionWorkTask?.cancel()
         foregroundNonCriticalInteractionWorkTask = nil
     }
 
     @MainActor
     private func scheduleForegroundNonCriticalInteractionWorkResume() {
-        guard canRunNonCriticalInteractionWork, loadedExerciseStateStamp != nil else {
+        guard canHydrateExerciseHistory, loadedExerciseStateStamp != nil else {
             return
         }
 
@@ -3157,8 +3169,8 @@ struct ActiveWorkoutView: View {
             await MainActor.run {
                 guard !Task.isCancelled else { return }
                 foregroundNonCriticalInteractionWorkTask = nil
-                guard canRunNonCriticalInteractionWork else { return }
-                scheduleExpandedExerciseHydrationIfNeeded()
+                guard canHydrateExerciseHistory else { return }
+                scheduleExerciseHistoryIfNeeded()
             }
         }
     }
@@ -3223,7 +3235,7 @@ struct ActiveWorkoutView: View {
             let backgroundStore = persistenceBackgroundStore
             return try await backgroundStore.perform("active-workout.finish-presentation") { backgroundContext in
                 try Self.finishSessionPresentation(
-                    completedSessionID: completion.sessionID,
+                    completion: completion,
                     modelContext: backgroundContext
                 )
             }
@@ -3231,12 +3243,12 @@ struct ActiveWorkoutView: View {
     }
 
     nonisolated private static func finishSessionPresentation(
-        completedSessionID: UUID,
+        completion: WorkoutCompletionCommitResult,
         modelContext: ModelContext
     ) throws -> ActiveWorkoutFinishResult {
         return try WGJPerformance.measure("workout-completion.presentation-fetch") {
             let completedSessionRepository = WorkoutSessionRepository(modelContext: modelContext)
-            guard let completedSession = try completedSessionRepository.session(id: completedSessionID) else {
+            guard let completedSession = try completedSessionRepository.session(id: completion.sessionID) else {
                 throw WorkoutSessionRepositoryError.sessionNotFound
             }
             let folderSnapshots: [ActiveWorkoutTemplateFolderSnapshot]
@@ -3256,6 +3268,7 @@ struct ActiveWorkoutView: View {
 
             return ActiveWorkoutFinishResult(
                 completedSessionID: completedSession.id,
+                nextScheduledWorkoutName: completion.nextScheduledWorkoutName,
                 completedSessionName: completedSession.name,
                 completedTemplateID: completedSession.templateID,
                 saveTemplateFolders: folderSnapshots,
@@ -3471,33 +3484,9 @@ private struct ActiveWorkoutHydrationResult: Sendable {
     let catalogMatchesByUUID: [String: TrainingGuidanceCatalogSnapshot]
 }
 
-private struct ActiveWorkoutDeferredHydrationResult: Sendable {
-    let previousResolutionByExerciseID: [UUID: WorkoutPreviousPerformanceResolution]
-    let componentResolutionByExerciseID: [UUID: ExerciseComponentRotationResolution]
-}
-
-private actor ActiveWorkoutDeferredHydrationWorker {
-    func loadAfterDelay(
-        _ delay: Duration,
-        backgroundStore: AppBackgroundStore,
-        session: ActiveWorkoutRuntimeSession,
-        exerciseIDs: Set<UUID>,
-        draftsByExerciseID: [UUID: [WorkoutSessionSetDraft]]
-    ) async throws -> ActiveWorkoutDeferredHydrationResult {
-        try await Task.sleep(for: delay)
-        return try await backgroundStore.perform("active-workout.hydrate.deferred") { backgroundContext in
-            try ActiveWorkoutView.loadDeferredHydrationResult(
-                modelContext: backgroundContext,
-                session: session,
-                exerciseIDs: exerciseIDs,
-                draftsByExerciseID: draftsByExerciseID
-            )
-        }
-    }
-}
-
 private struct ActiveWorkoutFinishResult: Sendable {
     let completedSessionID: UUID
+    let nextScheduledWorkoutName: String?
     let completedSessionName: String
     let completedTemplateID: UUID?
     let saveTemplateFolders: [ActiveWorkoutTemplateFolderSnapshot]

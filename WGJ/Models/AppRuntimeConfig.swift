@@ -168,7 +168,7 @@ nonisolated enum AppRuntimeConfig {
     static var canUseConfiguredCloudKitContainer: Bool {
         let processInfo = ProcessInfo.processInfo
         return canUseConfiguredCloudKitContainer(
-            isRunningXCTest: processInfo.environment["XCTestConfigurationFilePath"] != nil,
+            isRunningXCTest: isRunningTests,
             launchArguments: processInfo.arguments,
             cloudKitContainerIdentifier: cloudKitContainerIdentifier
         )
@@ -210,6 +210,7 @@ nonisolated enum UserDataSyncStateKind: Equatable, Sendable {
     case pending
     case checkFailed
     case degraded
+    case needsReview
 }
 
 nonisolated struct UserDataSyncStatusSnapshot: Equatable, Sendable {
@@ -326,6 +327,17 @@ nonisolated struct UserDataSyncStatusSnapshot: Equatable, Sendable {
             latestErrorDescription: description
         )
     }
+
+    static func needsReview(localMutationAt: Date? = nil, backupAt: Date? = nil) -> UserDataSyncStatusSnapshot {
+        UserDataSyncStatusSnapshot(
+            state: .needsReview,
+            title: "Review your iCloud backup",
+            detail: "Your data is saved on this iPhone.",
+            latestLocalMutationAt: localMutationAt,
+            latestSuccessfulExportAt: backupAt,
+            latestErrorDescription: nil
+        )
+    }
 }
 
 nonisolated enum RuntimeCloudAvailabilityRefreshPolicy {
@@ -365,6 +377,7 @@ final class AppRuntimeState {
     var userDataSyncStatus = UserDataSyncStatusSnapshot.localOnly(reason: nil)
     private(set) var cloudBackupUpdatedAt: Date?
     private(set) var cloudBackupContentSummary: UserDataCloudBackupContentSummary?
+    private(set) var needsCloudBackupReview = false
     private(set) var cloudBackupSessionRevision = 0
     @ObservationIgnored private var hasRequestedStartupCloudBackupStatusCheck = false
     var workoutNotificationStyle: WorkoutNotificationStyle = .timeSensitive
@@ -417,6 +430,7 @@ final class AppRuntimeState {
     func updateUserDataSyncStatus(_ snapshot: UserDataSyncStatusSnapshot) {
         userDataSyncStatusRevision += 1
         userDataSyncStatus = snapshot
+        if snapshot.state == .needsReview { needsCloudBackupReview = true }
     }
 
     func beginUserDataSyncStatusCheck(_ snapshot: UserDataSyncStatusSnapshot) -> Int? {
@@ -448,17 +462,20 @@ final class AppRuntimeState {
         return revision
     }
 
-    func finishCloudBackupMetadataCheck(_ metadata: UserDataCloudBackupRemoteMetadata?, matching revision: Int) {
+    func finishCloudBackupMetadataCheck(
+        _ metadata: UserDataCloudBackupRemoteMetadata?, requiresReview: Bool = false, matching revision: Int
+    ) {
         guard userDataSyncStatusRevision == revision, userDataSyncStatus.state == .checking else { return }
         cloudBackupUpdatedAt = metadata?.updatedAt
         cloudBackupContentSummary = metadata?.contentSummary
-        updateUserDataSyncStatus(.statusChecked(at: metadata?.updatedAt))
+        updateUserDataSyncStatus(requiresReview ? .needsReview(backupAt: metadata?.updatedAt) : .statusChecked(at: metadata?.updatedAt))
     }
 
     func recordSuccessfulCloudBackup(_ snapshot: UserDataCloudBackupRemoteSnapshot, sessionRevision: Int? = nil) {
         guard sessionRevision == nil || sessionRevision == cloudBackupSessionRevision else { return }
         cloudBackupUpdatedAt = snapshot.updatedAt
         cloudBackupContentSummary = snapshot.contentSummary
+        needsCloudBackupReview = false
         updateUserDataSyncStatus(.backedUp(at: snapshot.updatedAt))
     }
 
@@ -471,6 +488,7 @@ final class AppRuntimeState {
         cloudBackupSessionRevision += 1
         cloudBackupUpdatedAt = nil
         cloudBackupContentSummary = nil
+        needsCloudBackupReview = false
         updateUserDataSyncStatus(.statusChecked(at: nil))
     }
 
@@ -479,6 +497,7 @@ final class AppRuntimeState {
         hasRequestedStartupCloudBackupStatusCheck = false
         cloudBackupUpdatedAt = nil
         cloudBackupContentSummary = nil
+        needsCloudBackupReview = false
         updateUserDataSyncStatus(.localOnly(reason: nil))
     }
 
@@ -494,17 +513,19 @@ final class AppRuntimeState {
         self.keepsScreenAwake = keepsScreenAwake
     }
 
+    @discardableResult
     func refreshCloudAvailabilityIfNeeded(
         force: Bool = false,
         accountService: (any AccountStatusProviding)? = nil,
         runtimeTimeout: Duration = .seconds(2),
         now: Date = .now
-    ) {
-        guard cloudSyncEnabled else { return }
+    ) -> Task<Void, Never>? {
+        guard cloudSyncEnabled else { return nil }
 
         if force {
             cancelRuntimeCloudAvailabilityRefresh()
         } else {
+            if let runtimeCloudAvailabilityRefreshTask { return runtimeCloudAvailabilityRefreshTask }
             guard RuntimeCloudAvailabilityRefreshPolicy.shouldRefresh(
                 cloudSyncEnabled: cloudSyncEnabled,
                 force: force,
@@ -513,7 +534,7 @@ final class AppRuntimeState {
                 lastRefreshAt: lastRuntimeCloudAvailabilityRefreshAt,
                 now: now
             ) else {
-                return
+                return nil
             }
         }
 
@@ -536,6 +557,7 @@ final class AppRuntimeState {
         }
 
         runtimeCloudAvailabilityRefreshTask = refreshTask
+        return refreshTask
     }
 
     private static func runtimeErrorDescription(for reason: AccountUnavailableReason) -> String {
@@ -657,6 +679,7 @@ extension Notification.Name {
     nonisolated static let wgjDidDeleteAllUserData = Notification.Name("wgj.didDeleteAllUserData")
     nonisolated static let wgjWorkoutHistoryDidChange = Notification.Name("wgj.workoutHistoryDidChange")
     nonisolated static let wgjTemplateLibraryDidChange = Notification.Name("wgj.templateLibraryDidChange")
+    nonisolated static let wgjWorkoutScheduleDidAdvance = Notification.Name("wgj.workoutScheduleDidAdvance")
     nonisolated static let wgjUserDataRestoreDidComplete = Notification.Name("wgj.userDataRestoreDidComplete")
 }
 
@@ -779,6 +802,7 @@ final class AppNotificationRouter {
 
 struct WorkoutCompletionPresentation: Identifiable, Equatable {
     let sessionID: UUID
+    var nextScheduledWorkoutName: String? = nil
 
     var id: UUID { sessionID }
 }
@@ -929,8 +953,8 @@ final class WorkoutCompletionPresentationState {
         presentedWorkout = WorkoutCompletionPresentation(sessionID: sessionID)
     }
 
-    func queueAfterActiveWorkoutDismiss(sessionID: UUID) {
-        queuedWorkout = WorkoutCompletionPresentation(sessionID: sessionID)
+    func queueAfterActiveWorkoutDismiss(sessionID: UUID, nextScheduledWorkoutName: String? = nil) {
+        queuedWorkout = WorkoutCompletionPresentation(sessionID: sessionID, nextScheduledWorkoutName: nextScheduledWorkoutName)
     }
 
     func presentQueuedIfNeeded() {
@@ -966,17 +990,23 @@ nonisolated struct ActiveWorkoutPreparedFirstRenderSnapshot: Equatable, Sendable
 }
 
 nonisolated enum MainTabOverlayLayoutPolicy {
+    private static let verticalTabChromeStripBottomGap: CGFloat = 12
     private static let modernTabChromeStripBottomGap: CGFloat = 45
     private static let compactLegacyTabChromeStripBottomGap: CGFloat = 78
     private static let regularLegacyTabChromeStripBottomGap: CGFloat = 64
     private static let compactScreenHeight: CGFloat = 860
-    private static let activeWorkoutStripHeight: CGFloat = 64
+    private static let minimumWorkoutStripClearance: CGFloat = 64
     private static let activeWorkoutScrollClearance: CGFloat = 18
 
     static func activeWorkoutStripBottomGap(
         screenHeight: CGFloat,
-        usesModernTabChrome: Bool
+        usesModernTabChrome: Bool,
+        usesVerticalTabChrome: Bool
     ) -> CGFloat {
+        if usesVerticalTabChrome {
+            return verticalTabChromeStripBottomGap
+        }
+
         guard !usesModernTabChrome else {
             return modernTabChromeStripBottomGap
         }
@@ -986,8 +1016,8 @@ nonisolated enum MainTabOverlayLayoutPolicy {
             : regularLegacyTabChromeStripBottomGap
     }
 
-    static func activeWorkoutScrollBottomInset(stripBottomGap: CGFloat) -> CGFloat {
-        activeWorkoutStripHeight + stripBottomGap + activeWorkoutScrollClearance
+    static func activeWorkoutScrollBottomInset(stripHeight: CGFloat, stripBottomGap: CGFloat) -> CGFloat {
+        max(stripHeight, minimumWorkoutStripClearance) + stripBottomGap + activeWorkoutScrollClearance
     }
 }
 
@@ -1075,13 +1105,6 @@ final class ActiveWorkoutPresentationState {
         activeSessionID = nil
         isActiveWorkoutPresented = false
         isActiveWorkoutStripCollapsed = false
-    }
-
-    func stagePreparedPreviousPerformanceResolution(
-        _ resolutionByExerciseID: [UUID: WorkoutPreviousPerformanceResolution],
-        for sessionID: UUID
-    ) {
-        preparedPreviousPerformanceResolutionBySessionID[sessionID] = resolutionByExerciseID
     }
 
     func stagePreparedFirstRenderSnapshot(

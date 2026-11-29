@@ -5,7 +5,7 @@ import XCTest
 
 @MainActor
 final class CoachNarrativeLifecycleTests: XCTestCase {
-    func testDisplayReturnsFallbackWithoutStartingGenerationOrWritingCache() async throws {
+    func testMeasuredRecapHasNoGenerationOrCacheWrite() async throws {
         let store = CoachNarrativeStore(modelContainer: try AppSchema.makeInMemoryContainer(name: "CoachDisplay"))
         let calls = Mutex(0)
         let service = AppleCoachNarrativeService(
@@ -17,27 +17,54 @@ final class CoachNarrativeLifecycleTests: XCTestCase {
             }
         )
         let snapshot = snapshot()
-        let result = try await service.recapForDisplay(for: snapshot)
+        let result = AppleCoachNarrativeService.measuredRecap(for: snapshot)
         XCTAssertEqual(result.availabilityMode, .fallback)
-        XCTAssertEqual(result.body, snapshot.fallbackSummary)
-        let cached = try await store.recap(weekStart: snapshot.weekStart, revisionKey: snapshot.revisionKey)
+        XCTAssertFalse(result.body.isEmpty)
+        let cached = try await store.recap(weekStart: snapshot.period.start, revisionKey: snapshot.revisionKey)
         XCTAssertNil(cached)
         XCTAssertEqual(calls.withLock { $0 }, 0)
+
+        let incomplete = self.snapshot(fallbackSummary: "No strength workouts were logged in the last 7 days.")
+        let incompleteRecap = try await service.refreshRecapIfNeeded(for: incomplete)
+        XCTAssertEqual(incompleteRecap.body, incomplete.fallbackSummary)
+        XCTAssertEqual(calls.withLock { $0 }, 0)
+
+        let refreshed = try await service.refreshRecapIfNeeded(for: snapshot)
+        XCTAssertEqual(refreshed, result)
+        XCTAssertEqual(calls.withLock { $0 }, 1)
     }
 
-    func testExplicitRefreshPersistsGeneratedSummaryForDisplay() async throws {
+    func testExplicitRefreshPersistsGeneratedSummaryForTheNextOpening() async throws {
         let store = CoachNarrativeStore(modelContainer: try AppSchema.makeInMemoryContainer(name: "CoachRefresh"))
         let generated = CoachNarrativeSummary(headline: "Steady week", body: "You logged two workouts.", availabilityMode: .generated)
+        let calls = Mutex(0)
         let service = AppleCoachNarrativeService(
             cache: store,
             availabilityProvider: { true },
-            recapGenerator: { _ in generated }
+            recapGenerator: { _ in
+                calls.withLock { $0 += 1 }
+                return generated
+            }
         )
         let snapshot = snapshot()
         let refreshed = try await service.refreshRecapIfNeeded(for: snapshot)
         XCTAssertEqual(refreshed, generated)
-        let displayed = try await service.recapForDisplay(for: snapshot)
-        XCTAssertEqual(displayed, generated)
+        let cached = try await store.recap(weekStart: snapshot.period.start, revisionKey: snapshot.revisionKey)
+        XCTAssertEqual(cached, generated)
+        let reopened = try await service.refreshRecapIfNeeded(for: snapshot)
+        XCTAssertEqual(reopened, generated)
+        XCTAssertEqual(calls.withLock { $0 }, 1)
+    }
+
+    func testComparisonKeepsFractionalWorkoutBaseline() async throws {
+        let store = CoachNarrativeStore(modelContainer: try AppSchema.makeInMemoryContainer(name: "CoachComparison"))
+        let service = AppleCoachNarrativeService(cache: store, availabilityProvider: { false })
+        let average = 3.7
+        let summary = try await service.followUp(
+            for: .whatChanged, snapshot: snapshot(baselineAverageWorkoutCount: average)
+        )
+        let formattedAverage = average.formatted(.number.precision(.fractionLength(0...1)))
+        XCTAssertTrue(summary.body.contains("\(formattedAverage) per 7-day period"))
     }
 
     func testCancelledRefreshDoesNotPublishLateGeneration() async throws {
@@ -67,7 +94,7 @@ final class CoachNarrativeLifecycleTests: XCTestCase {
         await fulfillment(of: [returned], timeout: 2)
         await gate.release()
         await request.value
-        let cached = try await store.recap(weekStart: snapshot.weekStart, revisionKey: snapshot.revisionKey)
+        let cached = try await store.recap(weekStart: snapshot.period.start, revisionKey: snapshot.revisionKey)
         XCTAssertNil(cached)
     }
 
@@ -107,12 +134,15 @@ final class CoachNarrativeLifecycleTests: XCTestCase {
         XCTAssertEqual(calls.withLock { $0 }, 2)
     }
 
-    private func snapshot() -> WeeklyCoachInsightSnapshot {
-        WeeklyCoachInsightSnapshot(
-            weekStart: Date(timeIntervalSince1970: 1_800_000_000), revisionKey: "lifecycle",
-            baselineWeekCount: 4, completedWorkoutCount: 2, totalVolumeDelta: 0,
-            consistencyDelta: 0, topRisingSignals: [], topWatchSignals: [],
-            fallbackSummary: "You logged two workouts.", followUpKinds: []
+    private func snapshot(fallbackSummary: String = "", baselineAverageWorkoutCount: Double = 2) -> WeeklyCoachInsightSnapshot {
+        let saturday = Date(timeIntervalSince1970: 1_800_000_000)
+        return WeeklyCoachInsightSnapshot(
+            period: DateInterval(start: saturday, duration: 7 * 86_400),
+            calendar: Calendar(identifier: .iso8601),
+            baselinePeriod: DateInterval(start: saturday.addingTimeInterval(-42 * 86_400), end: saturday),
+            revisionKey: "lifecycle", baselineWeekCount: 6, completedWorkoutCount: 2, totalVolumeDelta: 0,
+            baselineAverageWorkoutCount: baselineAverageWorkoutCount, topRisingSignals: [], topWatchSignals: [],
+            fallbackSummary: fallbackSummary, followUpKinds: []
         )
     }
 }

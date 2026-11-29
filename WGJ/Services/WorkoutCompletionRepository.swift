@@ -9,6 +9,13 @@ nonisolated enum WorkoutCompletionDisposition: Equatable, Sendable {
 nonisolated struct WorkoutCompletionCommitResult: Equatable, Sendable {
     let sessionID: UUID
     let disposition: WorkoutCompletionDisposition
+    let nextScheduledWorkoutName: String?
+
+    init(sessionID: UUID, disposition: WorkoutCompletionDisposition, nextScheduledWorkoutName: String? = nil) {
+        self.sessionID = sessionID
+        self.disposition = disposition
+        self.nextScheduledWorkoutName = nextScheduledWorkoutName
+    }
 }
 
 nonisolated enum ActiveWorkoutRestorePolicy {
@@ -94,12 +101,8 @@ nonisolated final class WorkoutCompletionRepository {
             )
         }
 
-        let sessionID = try WorkoutCompletionMaterializer(modelContext: modelContext, boundaryEffects: boundaryEffects)
+        return try WorkoutCompletionMaterializer(modelContext: modelContext, boundaryEffects: boundaryEffects)
             .finish(session: runtimeSession, notes: notes)
-        return WorkoutCompletionCommitResult(
-            sessionID: sessionID,
-            disposition: .inserted
-        )
     }
 
     private func existingSession(id: UUID) throws -> WorkoutSession? {
@@ -121,8 +124,7 @@ nonisolated private final class WorkoutCompletionMaterializer {
         self.boundaryEffects = boundaryEffects
     }
 
-    @discardableResult
-    func finish(session runtimeSession: ActiveWorkoutRuntimeSession, notes: String? = nil) throws -> UUID {
+    func finish(session runtimeSession: ActiveWorkoutRuntimeSession, notes: String? = nil) throws -> WorkoutCompletionCommitResult {
         var runtimeSession = runtimeSession
         runtimeSession.normalizeSetRestToExerciseDefaults()
         let completedAt = Date()
@@ -244,6 +246,12 @@ nonisolated private final class WorkoutCompletionMaterializer {
         applyCalorieEstimate(to: completedSession, referenceDate: completedAt)
         _ = try HistoryProjectionRepository(modelContext: modelContext).rebuildFacts(forSessionID: completedSession.id, persistChanges: false)
 
+        var advancedSchedule: WorkoutSchedule?
+        if let turnID = runtimeSession.scheduleTurnID, let templateID = runtimeSession.templateID {
+            advancedSchedule = try WorkoutScheduleRepository(modelContext: modelContext)
+                .advanceAfterCompletion(turnID: turnID, templateID: templateID)
+        }
+
         try WGJPerformance.measure("workout-completion.save") {
             try modelContext.saveWithRecoveryProtection()
         }
@@ -252,9 +260,19 @@ nonisolated private final class WorkoutCompletionMaterializer {
         // Canonical rows and their small projection commit at the same local boundary.
         // Maintenance remains a recovery path, not a prerequisite for accurate reads.
         WorkoutHistoryChangeBroadcaster.post()
+        if advancedSchedule != nil {
+            NotificationCenter.default.post(name: .wgjWorkoutScheduleDidAdvance, object: nil)
+        }
         boundaryEffects.scheduleBackup(container, .workoutCompleted)
 
-        return completedSession.id
+        let nextTemplate = advancedSchedule?.nextStep.flatMap { step in
+            try? TemplateRepository(modelContext: modelContext).template(id: step.templateID)
+        }
+        return WorkoutCompletionCommitResult(
+            sessionID: completedSession.id,
+            disposition: .inserted,
+            nextScheduledWorkoutName: nextTemplate?.name
+        )
     }
 
     private func applyCalorieEstimate(to session: WorkoutSession, referenceDate: Date) {

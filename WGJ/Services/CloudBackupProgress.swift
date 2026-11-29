@@ -47,6 +47,12 @@ final class CloudBackupOperation: Identifiable {
     enum Outcome: Equatable {
         case success(String)
         case failure(String)
+        case reviewRequired(String)
+
+        var isSuccess: Bool {
+            if case .success = self { return true }
+            return false
+        }
     }
 
     let id = UUID()
@@ -69,6 +75,7 @@ final class CloudBackupOperation: Identifiable {
         switch outcome {
         case .success: kind == .backup ? "Backup complete" : "Restore complete"
         case .failure: kind == .backup ? "Backup stopped" : "Restore stopped"
+        case .reviewRequired: "Review your iCloud backup"
         case nil: kind == .backup ? "Backing up to iCloud" : "Restoring from iCloud"
         }
     }
@@ -153,7 +160,7 @@ final class CloudBackupProgressCenter {
     func finish(_ operation: CloudBackupOperation, outcome: CloudBackupOperation.Outcome) {
         guard operation.isRunning else { return }
         operation.finish(outcome)
-        if operation.foreground, case .failure = outcome { requestPresentation(operation) }
+        if operation.foreground, !outcome.isSuccess { requestPresentation(operation) }
         if !operation.needsPresentation {
             operations.removeAll { $0.id == operation.id }
         }

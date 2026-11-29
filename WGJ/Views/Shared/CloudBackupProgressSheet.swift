@@ -3,6 +3,7 @@ import SwiftUI
 struct CloudBackupProgressSheet: View {
     @Environment(\.dismiss) private var dismiss
     let operation: CloudBackupOperation
+    var onReview: (() -> Void)?
     @State private var contentHeight: CGFloat = 360
 
     var body: some View {
@@ -47,11 +48,25 @@ struct CloudBackupProgressSheet: View {
                         .font(.body)
                         .foregroundStyle(WGJTheme.textSecondary)
                         .textSelection(.enabled)
-                    Button { dismiss() } label: {
-                        Text("Done").frame(maxWidth: .infinity)
-                    }
+                    if case .reviewRequired = operation.outcome, let onReview {
+                        Button {
+                            onReview()
+                            dismiss()
+                        } label: {
+                            Text("Review Backup").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(WGJPrimaryButtonStyle())
+                        .accessibilityIdentifier("cloud-backup-progress-review")
+
+                        Button("Review Later") { dismiss() }
+                            .buttonStyle(WGJGhostButtonStyle())
+                    } else {
+                        Button { dismiss() } label: {
+                            Text("Done").frame(maxWidth: .infinity)
+                        }
                         .buttonStyle(WGJPrimaryButtonStyle())
                         .accessibilityIdentifier("cloud-backup-progress-done")
+                    }
                 }
             }
             .multilineTextAlignment(.center)
@@ -75,7 +90,7 @@ struct CloudBackupProgressSheet: View {
     private var symbol: String {
         switch operation.outcome {
         case .success: "checkmark.icloud.fill"
-        case .failure: "exclamationmark.icloud.fill"
+        case .failure, .reviewRequired: "exclamationmark.icloud.fill"
         case nil: operation.kind == .backup ? "icloud.and.arrow.up" : "icloud.and.arrow.down"
         }
     }
@@ -83,14 +98,14 @@ struct CloudBackupProgressSheet: View {
     private var tint: Color {
         switch operation.outcome {
         case .success: WGJTheme.success
-        case .failure: WGJTheme.accentGold
+        case .failure, .reviewRequired: WGJTheme.accentGold
         case nil: WGJTheme.accentBlue
         }
     }
 
     private var resultMessage: String {
         switch operation.outcome {
-        case .success(let message), .failure(let message): message
+        case .success(let message), .failure(let message), .reviewRequired(let message): message
         case nil: ""
         }
     }

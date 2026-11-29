@@ -56,6 +56,7 @@ struct WGJApp: App {
             }
             .task {
                 _ = await AppDataArtifactCleanupQueue.shared.retryPending()
+                await ActiveWorkoutSnapshotStore.shared.retryDiscardedRouteCleanups()
             }
         }
     }
@@ -163,6 +164,16 @@ struct WGJApp: App {
                 }
             }
             template.exercises = [exercise]
+            if ProcessInfo.processInfo.arguments.contains("UITEST_TEMPLATE_ROTATION") {
+                exercise.components = [
+                    TemplateExerciseComponent(templateExerciseID: exercise.id, catalogExerciseUUID: "ui-test-bench",
+                        exerciseNameSnapshot: "Bench Press", categorySnapshot: "Strength", muscleSummarySnapshot: "Chest",
+                        templateExercise: exercise),
+                    TemplateExerciseComponent(templateExerciseID: exercise.id, catalogExerciseUUID: "ui-test-incline",
+                        exerciseNameSnapshot: "Incline Press", categorySnapshot: "Strength", muscleSummarySnapshot: "Chest",
+                        sortOrder: 1, templateExercise: exercise)
+                ]
+            }
             if ProcessInfo.processInfo.arguments.contains("UITEST_SEED_SUPERSET") {
                 context.autosaveEnabled = false
                 let roundRest = ProcessInfo.processInfo.arguments.contains("UITEST_SUPERSET_SHORT_REST") ? 15 : 75
@@ -225,10 +236,11 @@ struct WGJApp: App {
         }
         if ProcessInfo.processInfo.arguments.contains("UITEST_SEED_TEMPLATE_LIBRARY") {
             let context = ModelContext(container)
-            for index in 1...16 {
+            for index in 1...40 {
                 context.insert(WorkoutTemplate(
                     folderID: TemplateRepository.unfiledFolderID,
                     name: String(format: "Library Plan %02d", index),
+                    notes: index.isMultiple(of: 3) ? "Allow extra rest between the main working sets." : "",
                     sortOrder: index
                 ))
             }
@@ -306,6 +318,7 @@ struct WGJApp: App {
             ProfileWidgetConfig.self,
             TemplateFolder.self,
             WorkoutTemplate.self,
+            WorkoutScheduleRecord.self,
             TemplateCardioBlock.self,
             TemplateExercise.self,
             TemplateExerciseComponent.self,

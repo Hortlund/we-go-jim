@@ -1,13 +1,13 @@
 {
-  "originHash" : "83ce07097337b2acc850960599eeaa08d98d371024b1cdc0a4b0dc7f4085dc1c",
+  "originHash" : "90e1a9b069e962486bb06e2883287613ead80bba40fac319df156d16df3c3d22",
   "pins" : [
     {
       "identity" : "musclemap",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/melihcolpan/MuscleMap",
       "state" : {
-        "revision" : "7dc03071e03052e8bd4f6351e9176994cd28aa7d",
-        "version" : "1.6.4"
+        "revision" : "3aa662bd5147463b20d523f95d74e1a12c7c8b2e",
+        "version" : "1.9.0"
       }
     }
   ],
