@@ -36,36 +36,45 @@ final class ActiveWorkoutSnapshotRevisionTests: XCTestCase {
         let routesDirectory = directory.appendingPathComponent("Routes", isDirectory: true)
         let routeStore = CardioRouteStore(directory: routesDirectory)
         let snapshotStore = ActiveWorkoutSnapshotStore(baseDirectory: directory)
+        let savedActivity = makeOutdoorWalk()
         var discarded = makeStoredSnapshot(revision: 1, name: "Canceled walk")
+        discarded.session.cardioBlocks = [savedActivity]
         _ = try await snapshotStore.save(discarded)
 
-        let activity = makeOutdoorWalk()
-        discarded.session.cardioBlocks.append(activity)
-        let discardedRoute = makeRecordedRoute(sessionID: discarded.session.id, activityID: activity.id)
-        let replacement = ActiveWorkoutStoredSnapshot(revision: 2, session: ActiveWorkoutRuntimeSession(name: "New workout"))
+        let unsavedActivity = makeOutdoorWalk()
+        discarded.revision += 1
+        discarded.session.cardioBlocks = [unsavedActivity]
+        let discardedSessionID = discarded.session.id
+        let discardedActivityIDs: Set<UUID> = [savedActivity.id, unsavedActivity.id]
+        let replacement = ActiveWorkoutStoredSnapshot(revision: 3, session: ActiveWorkoutRuntimeSession(name: "New workout"))
         let retainedRoute = makeRecordedRoute(sessionID: replacement.session.id, activityID: UUID())
         let generation = await routeStore.writeGeneration()
-        try await routeStore.save(discardedRoute, generation: generation)
         try await routeStore.save(retainedRoute, generation: generation)
 
         try await snapshotStore.discardSession(discarded)
         _ = try await snapshotStore.save(replacement)
-        // A damaged file still needs removal by the activity ID saved in the cleanup record.
-        let damagedFile = routesDirectory.appendingPathComponent("\(activity.id.uuidString).json")
-        try Data("Truncated route".utf8).write(to: damagedFile)
+        // Damaged routes can only be identified by their recorded activity IDs.
+        let damagedFiles = discardedActivityIDs.map { routesDirectory.appendingPathComponent("\($0.uuidString).json") }
+        for file in damagedFiles {
+            try Data("Truncated route".utf8).write(to: file)
+        }
 
         let firstLaunch = ActiveWorkoutSnapshotStore(baseDirectory: directory)
         await firstLaunch.retryDiscardedRouteCleanups { _, _ in throw CocoaError(.fileWriteNoPermission) }
-        XCTAssertTrue(FileManager.default.fileExists(atPath: damagedFile.path))
+        for file in damagedFiles {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        }
 
         let secondLaunch = ActiveWorkoutSnapshotStore(baseDirectory: directory)
         let reopenedRoutes = CardioRouteStore(directory: routesDirectory)
         await secondLaunch.retryDiscardedRouteCleanups { sessionID, activityIDs in
-            XCTAssertEqual(sessionID, discardedRoute.sessionID)
-            XCTAssertEqual(activityIDs, [activity.id])
+            XCTAssertEqual(sessionID, discardedSessionID)
+            XCTAssertEqual(activityIDs, discardedActivityIDs)
             try await reopenedRoutes.delete(sessionID: sessionID, activityIDs: activityIDs)
         }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: damagedFile.path))
+        for file in damagedFiles {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        }
         let savedRoute = try await reopenedRoutes.load(activityID: retainedRoute.activityID)
         let savedDraft = try await secondLaunch.loadStoredSnapshot()
         XCTAssertEqual(savedRoute, retainedRoute)
@@ -86,6 +95,9 @@ final class ActiveWorkoutSnapshotRevisionTests: XCTestCase {
         let generation = await routeStore.writeGeneration()
         try await routeStore.save(route, generation: generation)
 
+        let unsavedActivity = makeOutdoorWalk()
+        snapshot.revision += 1
+        snapshot.session.cardioBlocks = [unsavedActivity]
         let blockedDestination = directory.appendingPathComponent("discarded-workout-\(snapshot.session.id.uuidString).json")
         try FileManager.default.createDirectory(at: blockedDestination, withIntermediateDirectories: false)
         do {
@@ -97,11 +109,23 @@ final class ActiveWorkoutSnapshotRevisionTests: XCTestCase {
 
         let reopened = ActiveWorkoutSnapshotStore(baseDirectory: directory)
         await reopened.retryDiscardedRouteCleanups { _, _ in XCTFail("A failed discard must not delete a route") }
-        let retained = try await reopened.loadStoredSnapshot()
-        XCTAssertEqual(retained?.session.id, snapshot.session.id)
-        XCTAssertEqual(retained?.session.cardioBlocks.map(\.id), [activity.id])
+        let retainedSnapshot = try await reopened.loadStoredSnapshot()
+        let retained = try XCTUnwrap(retainedSnapshot)
+        XCTAssertEqual(retained.session.id, snapshot.session.id)
+        XCTAssertEqual(retained.revision, snapshot.revision)
+        XCTAssertEqual(retained.session.cardioBlocks.map(\.id), [unsavedActivity.id])
         let retainedRoute = try await routeStore.load(activityID: activity.id)
         XCTAssertEqual(retainedRoute, route)
+
+        try FileManager.default.removeItem(at: blockedDestination)
+        try await reopened.discardSession(retained)
+        await reopened.retryDiscardedRouteCleanups { sessionID, activityIDs in
+            XCTAssertEqual(sessionID, route.sessionID)
+            XCTAssertEqual(activityIDs, [activity.id, unsavedActivity.id])
+            try await routeStore.delete(sessionID: sessionID, activityIDs: activityIDs)
+        }
+        let deletedRoute = try await routeStore.load(activityID: activity.id)
+        XCTAssertNil(deletedRoute)
     }
 
     func testDiscardWithoutSavedDraftRecordsKnownRouteForRelaunch() async throws {

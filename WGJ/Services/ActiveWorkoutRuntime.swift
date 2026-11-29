@@ -750,6 +750,17 @@ actor ActiveWorkoutSnapshotStore: ActiveWorkoutSnapshotStoring {
         let activityIDs: Set<UUID>
     }
 
+    private nonisolated struct SnapshotWithRouteCleanup: Encodable {
+        let snapshot: ActiveWorkoutStoredSnapshot
+        let cleanup: DiscardedRouteCleanup
+
+        func encode(to encoder: any Encoder) throws {
+            // Keep the draft readable until its rename commits the discard.
+            try snapshot.encode(to: encoder)
+            try cleanup.encode(to: encoder)
+        }
+    }
+
     nonisolated static var defaultSnapshotURL: URL {
         defaultBaseDirectory().appendingPathComponent(defaultFileName)
     }
@@ -1047,10 +1058,12 @@ actor ActiveWorkoutSnapshotStore: ActiveWorkoutSnapshotStoring {
                     try delete()
                     return
                 }
-                let savedActivityIDs = Set(saved?.session.cardioBlocks.map(\.id) ?? [])
+                let savedActivityIDs = (try? JSONDecoder().decode(DiscardedRouteCleanup.self, from: data))?.activityIDs
+                    ?? Set(saved?.session.cardioBlocks.map(\.id) ?? [])
                 if !activityIDs.isSubset(of: savedActivityIDs) {
-                    // Keep identities added since the last save, including those of damaged route files.
-                    try encoder.encode(snapshot).write(to: snapshotURL, options: [.atomic])
+                    let cleanup = DiscardedRouteCleanup(activityIDs: activityIDs.union(savedActivityIDs))
+                    let annotatedSnapshot = SnapshotWithRouteCleanup(snapshot: snapshot, cleanup: cleanup)
+                    try encoder.encode(annotatedSnapshot).write(to: snapshotURL, options: [.atomic])
                     cachedSnapshotData = nil
                 }
                 // A same-directory rename retires the active draft and publishes its cleanup in one step.
