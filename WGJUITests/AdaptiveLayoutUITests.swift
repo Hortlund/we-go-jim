@@ -1451,6 +1451,47 @@ final class AdaptiveLayoutUITests: XCTestCase {
     }
 
     @MainActor
+    func testCoachBriefShowsRollingWindowAndBaselineDetails() {
+        let app = launchLocalApp(additionalArguments: ["MARKETING_SHOWCASE"])
+        app.buttons["Profile"].firstMatch.tap()
+        let profile = app.scrollViews["profile-content-root"]
+        XCTAssertTrue(profile.waitForExistence(timeout: 8))
+        let brief = app.buttons["profile-coach-brief-widget-button"]
+        XCTAssertTrue(brief.waitForExistence(timeout: 10))
+        for _ in 0..<18 {
+            if brief.isHittable, brief.frame.maxY < profile.frame.maxY - 100 { break }
+            scrollVertically(profile)
+        }
+        XCTAssertTrue(brief.isHittable)
+        XCTAssertTrue(brief.label.contains("Last 7 days"))
+        attachCoachScreen("Coach Brief profile card", in: app)
+        brief.tap()
+
+        let detail = app.scrollViews["profile-coach-analysis-sheet"]
+        XCTAssertTrue(detail.waitForExistence(timeout: 5))
+        XCTAssertTrue(detail.staticTexts["Last 7 days"].exists)
+        XCTAssertTrue(detail.staticTexts["6 earlier seven-day periods with workouts"].exists)
+        XCTAssertTrue(detail.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Baseline ·")).firstMatch.exists)
+        attachCoachScreen("Coach Brief detail", in: app)
+
+        let question = detail.buttons["profile-coach-follow-up-whatChanged"]
+        for _ in 0..<10 where !question.isHittable { scrollVertically(detail) }
+        XCTAssertTrue(question.isHittable)
+        question.tap()
+        XCTAssertTrue(detail.staticTexts["profile-coach-follow-up-answer"].waitForExistence(timeout: 8))
+        app.buttons["profile-coach-analysis-done"].tap()
+        XCTAssertTrue(detail.waitForNonExistence(timeout: 4))
+    }
+
+    @MainActor
+    private func attachCoachScreen(_ name: String, in app: XCUIApplication) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    @MainActor
     func testProfileWidgetReorderPersistsAfterClosingManager() {
         let app = launchLocalApp()
         app.buttons["Profile"].firstMatch.tap()

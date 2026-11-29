@@ -427,47 +427,127 @@ final class ProfileDataEfficiencyTests: XCTestCase {
         XCTAssertEqual(try ProfileRepository(modelContext: ModelContext(container)).currentProfileSnapshot()?.displayName, "Cloud name")
     }
 
-    func testCoachOnlyHydratesCurrentAndSixPopulatedBaselineWeeks() throws {
+    func testCoachOnlyHydratesLastSevenDaysAndSixPopulatedBaselinePeriods() throws {
         let container = try container()
         let context = ModelContext(container)
         let now = Date(timeIntervalSince1970: 1_780_000_000)
-        let current = calendar.dateInterval(of: .weekOfYear, for: now)!
+        let today = calendar.startOfDay(for: now)
+        let currentStart = calendar.date(byAdding: .day, value: -6, to: today)!
+        let currentEnd = calendar.date(byAdding: .day, value: 1, to: today)!
         var expected: Set<UUID> = []
         for index in 0..<40 {
-            let date = calendar.date(byAdding: .weekOfYear, value: -index * 3, to: current.start)!.addingTimeInterval(3_600)
+            let date = calendar.date(byAdding: .day, value: -index * 21, to: currentStart)!.addingTimeInterval(3_600)
             let fact = fact(date: date)
             context.insert(fact)
             if index < 7 { expected.insert(fact.sessionSetID) }
         }
-        let archived = fact(date: current.start.addingTimeInterval(-3_600))
+        let archived = fact(date: currentStart.addingTimeInterval(-3_600))
         archived.isArchived = true
         context.insert(archived)
+        context.insert(fact(date: currentEnd))
         try context.saveWithRecoveryProtection()
         let service = WeeklyCoachInsightService(modelContext: context, calendar: calendar)
-        let facts = try service.projectedFacts(currentWeekStart: current.start, currentWeekEnd: current.end)
-        XCTAssertEqual(Set(facts.map(\.sessionSetID)), expected)
         let snapshot = try service.weeklyInsightSnapshot(asOf: now)
-        XCTAssertEqual(snapshot.baselineWeekCount, 6)
+        XCTAssertEqual(snapshot.period, DateInterval(start: currentStart, end: currentEnd))
+        let facts = try service.projectedFacts(for: snapshot.period)
+        XCTAssertEqual(facts.baseline.count, 6)
+        XCTAssertEqual(Set((facts.recent + facts.baseline.flatMap(\.facts)).map(\.sessionSetID)), expected)
+        XCTAssertEqual(snapshot.baselinePeriod?.start, calendar.date(byAdding: .day, value: -126, to: currentStart))
+        XCTAssertEqual(snapshot.baselinePeriod?.end, calendar.date(byAdding: .day, value: -14, to: currentStart))
         XCTAssertEqual(snapshot.completedWorkoutCount, 1)
         XCTAssertEqual(snapshot.totalVolumeDelta, 0)
         XCTAssertFalse(context.hasChanges)
     }
 
-    func testCoachCacheTracksHistoryRevisionAndWeek() throws {
+    func testCoachCacheTracksHistoryRevisionAndRollingDay() throws {
         let container = try container()
         let context = ModelContext(container)
-        let now = Date()
-        context.insert(fact(date: now))
+        let now = calendar.date(from: DateComponents(year: 2026, month: 11, day: 24, hour: 12))!
+        let oldest = calendar.date(byAdding: .day, value: -6, to: now)!
+        context.insert(fact(date: oldest))
         try context.saveWithRecoveryProtection()
         let service = WeeklyCoachInsightService(modelContext: context, calendar: calendar)
         XCTAssertEqual(try service.weeklyInsightSnapshot(asOf: now).completedWorkoutCount, 1)
         context.insert(fact(date: now))
         try context.saveWithRecoveryProtection()
         HistoryAnalyticsCache.shared.invalidate(container: container)
-        XCTAssertEqual(try service.weeklyInsightSnapshot(asOf: now).completedWorkoutCount, 2)
-        XCTAssertEqual(try service.weeklyInsightSnapshot(asOf: calendar.date(byAdding: .weekOfYear, value: 1, to: now)!).completedWorkoutCount, 0)
-        HistoryAnalyticsCache.shared.clear()
-        XCTAssertEqual(try service.weeklyInsightSnapshot(asOf: now).completedWorkoutCount, 2)
+        let beforeMidnight = try service.weeklyInsightSnapshot(asOf: now)
+        XCTAssertEqual(beforeMidnight.completedWorkoutCount, 2)
+        let nextDay = try service.weeklyInsightSnapshot(asOf: calendar.date(byAdding: .day, value: 1, to: now)!)
+        XCTAssertEqual(nextDay.completedWorkoutCount, 1)
+        XCTAssertNotEqual(beforeMidnight.revisionKey, nextDay.revisionKey)
+    }
+
+    func testCoachUsesLocalDatesWhenDaylightSavingSkipsMidnight() throws {
+        let context = ModelContext(try container())
+        var santiago = calendar
+        santiago.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Santiago"))
+        func date(_ month: Int, _ day: Int, hour: Int = 0, minute: Int = 0) throws -> Date {
+            try XCTUnwrap(santiago.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour, minute: minute)))
+        }
+
+        let firstDay = try date(8, 31)
+        let firstDayWorkout = fact(date: try date(8, 31, minute: 30))
+        let transitionWorkout = fact(date: try date(9, 6, hour: 18))
+        let nextDay = try date(9, 7)
+        let nextDayWorkout = fact(date: try date(9, 7, minute: 30))
+        [firstDayWorkout, transitionWorkout, nextDayWorkout].forEach(context.insert)
+        for index in 1...5 {
+            let earlier = try XCTUnwrap(santiago.date(byAdding: .day, value: -index * 7, to: transitionWorkout.completedAt))
+            context.insert(fact(date: earlier))
+        }
+        try context.saveWithRecoveryProtection()
+
+        let service = WeeklyCoachInsightService(modelContext: context, calendar: santiago)
+        let transitionDay = try service.weeklyInsightSnapshot(asOf: date(9, 6, hour: 20))
+        XCTAssertEqual(transitionDay.period, DateInterval(start: firstDay, end: nextDay))
+        let transitionFacts = try service.projectedFacts(for: transitionDay.period)
+        XCTAssertEqual(Set(transitionFacts.recent.map(\.sessionSetID)),
+                       [firstDayWorkout.sessionSetID, transitionWorkout.sessionSetID])
+
+        let afterTransition = try service.weeklyInsightSnapshot(asOf: date(9, 13, hour: 12))
+        XCTAssertEqual(afterTransition.period.start, nextDay)
+        XCTAssertEqual(afterTransition.baselinePeriod?.end, nextDay)
+        XCTAssertEqual(afterTransition.baselineWeekCount, 6)
+        XCTAssertEqual(afterTransition.completedWorkoutCount, 1)
+        XCTAssertTrue(afterTransition.fallbackSummary.isEmpty)
+    }
+
+    func testCoachCarriesWeekendTrainingIntoMondayAndOnlyComparesLoggedLifts() throws {
+        let context = ModelContext(try container())
+        let monday = calendar.date(from: DateComponents(year: 2026, month: 11, day: 23, hour: 12))!
+        let sunday = calendar.date(byAdding: .day, value: -1, to: monday)!
+        let saturday = calendar.date(byAdding: .day, value: -2, to: monday)!
+
+        for index in 1...6 {
+            let date = calendar.date(byAdding: .day, value: -7 * index, to: saturday)!
+            context.insert(fact(date: date, exerciseID: "squat"))
+            if index <= 2 {
+                context.insert(fact(date: date))
+            }
+        }
+        context.insert(fact(date: saturday, volume: 750))
+        context.insert(fact(date: monday, exerciseID: "new-lift"))
+        try context.saveWithRecoveryProtection()
+
+        let service = WeeklyCoachInsightService(modelContext: context, calendar: calendar)
+        let before = try service.weeklyInsightSnapshot(asOf: sunday)
+        let after = try service.weeklyInsightSnapshot(asOf: monday)
+        XCTAssertEqual(before.completedWorkoutCount, 1)
+        XCTAssertEqual(after.completedWorkoutCount, 2)
+        for snapshot in [before, after] {
+            XCTAssertEqual(snapshot.baselineWeekCount, 6)
+            XCTAssertTrue(snapshot.fallbackSummary.isEmpty)
+            XCTAssertEqual(snapshot.topRisingSignals.map(\.catalogExerciseUUID), ["bench"])
+            XCTAssertEqual(snapshot.topRisingSignals.first?.deltaPercentage, 50)
+            XCTAssertTrue(snapshot.topWatchSignals.isEmpty)
+        }
+
+        let empty = try service.weeklyInsightSnapshot(asOf: calendar.date(byAdding: .day, value: 7, to: monday)!)
+        XCTAssertEqual(empty.completedWorkoutCount, 0)
+        XCTAssertNil(empty.totalVolumeDelta)
+        XCTAssertTrue(empty.topWatchSignals.isEmpty)
+        XCTAssertTrue(empty.followUpKinds.isEmpty)
     }
 
     func testCoachRetentionRemovesOldAndExcessRevisionsAndIsIdempotent() throws {
@@ -513,11 +593,11 @@ final class ProfileDataEfficiencyTests: XCTestCase {
         XCTAssertEqual(try context.fetchCount(FetchDescriptor<CachedCoachNarrative>(predicate: #Predicate { $0.weekStart == week })), 3)
     }
 
-    private func fact(date: Date) -> CompletedSetFact {
+    private func fact(date: Date, exerciseID: String = "bench", volume: Double = 500) -> CompletedSetFact {
         CompletedSetFact(sessionSetID: UUID(), sessionID: UUID(), sessionExerciseID: UUID(),
-            catalogExerciseUUID: "bench", exerciseNameSnapshot: "Bench", completedAt: date,
+            catalogExerciseUUID: exerciseID, exerciseNameSnapshot: exerciseID == "bench" ? "Bench" : exerciseID, completedAt: date,
             setIndex: 0, isWarmup: false, reps: 5, weight: 100, loadUnit: .kg,
-            normalizedWeightKg: 100, estimatedOneRepMaxKg: 116, volumeKg: 500, sourceSessionUpdatedAt: date)
+            normalizedWeightKg: 100, estimatedOneRepMaxKg: 116, volumeKg: volume, sourceSessionUpdatedAt: date)
     }
 }
 

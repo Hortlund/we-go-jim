@@ -28,6 +28,7 @@
         "AdaptiveLayoutUITests/testTemplateDropsStayIndependentAndCarryIntoCompactWorkoutRows",
         "AdaptiveLayoutUITests/testWorkoutDropsStackAtAccessibilityTextSize",
         "AdaptiveLayoutUITests/testLargeTextWorkoutStripAndFinishConfirmationStayReachable",
+        "AdaptiveLayoutUITests/testCoachBriefShowsRollingWindowAndBaselineDetails",
         "AdaptiveLayoutUITests/testBackgroundRestNotificationAppearsNearTheTimerDeadline",
         "AdaptiveLayoutUITests/testBackgroundRestNotificationAppearsNearTheDeadlineWithLiveActivity",
         "AdaptiveLayoutUITests/testLiveActivitiesSettingDefaultsOffAndCanBeEnabled",

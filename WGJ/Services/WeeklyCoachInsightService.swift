@@ -4,6 +4,7 @@ import Synchronization
 
 nonisolated final class WeeklyCoachInsightService {
     private static let baselineWindowCount = 6
+    private static let daysPerPeriod = 7
     private static let maxSignalCount = 3
 
     private let calendar: Calendar
@@ -11,7 +12,7 @@ nonisolated final class WeeklyCoachInsightService {
     private struct CacheKey: Hashable {
         let revision: HistoryRevision
         let calendar: Calendar
-        let week: Date
+        let period: DateInterval
     }
     private static let snapshots = Mutex<[ObjectIdentifier: (CacheKey, WeeklyCoachInsightSnapshot)]>([:])
 
@@ -21,40 +22,46 @@ nonisolated final class WeeklyCoachInsightService {
     }
 
     func weeklyInsightSnapshot(asOf referenceDate: Date = .now) throws -> WeeklyCoachInsightSnapshot {
-        let currentWeekStart = weekStart(for: referenceDate)
-        let currentWeekEnd = calendar.date(byAdding: .day, value: 7, to: currentWeekStart) ?? currentWeekStart
+        let today = calendar.startOfDay(for: referenceDate)
+        let end = startOfDay(addingDays: 1, to: today) ?? referenceDate
+        let start = startOfDay(addingDays: -(Self.daysPerPeriod - 1), to: today) ?? today
+        let period = DateInterval(start: start, end: end)
 
-        let key = CacheKey(revision: HistoryAnalyticsCache.shared.token(for: modelContext.container), calendar: calendar, week: currentWeekStart)
+        let key = CacheKey(revision: HistoryAnalyticsCache.shared.token(for: modelContext.container), calendar: calendar, period: period)
         if !modelContext.hasChanges, let cached = Self.snapshots.withLock({ $0[key.revision.containerID] }), cached.0 == key {
             return cached.1
         }
-        let facts = try projectedFacts(currentWeekStart: currentWeekStart, currentWeekEnd: currentWeekEnd)
-        let buckets = try weeklyBuckets(
-            from: facts,
-            currentWeekStart: currentWeekStart,
-            currentWeekEnd: currentWeekEnd
-        )
-
-        let baselineWeeks = recentBaselineWeeks(from: buckets.baselineBuckets)
+        let facts = try projectedFacts(for: period)
+        let allFacts = facts.recent + facts.baseline.flatMap(\.facts)
+        let assistanceIDs = try ExerciseLoadContextRepository.assistanceIDs(for: Set(allFacts.map(\.catalogExerciseUUID)), in: modelContext)
+        let weightedIDs = Set(allFacts.filter { ($0.volumeKg ?? 0) > 0 }.map(\.catalogExerciseUUID))
+        func bucket(for facts: [CompletedSetFact]) -> WeeklyCoachWeekBucket {
+            facts.reduce(into: WeeklyCoachWeekBucket()) { bucket, fact in
+                bucket.ingest(fact, usesAssistance: assistanceIDs.contains(fact.catalogExerciseUUID),
+                              tracksVolume: weightedIDs.contains(fact.catalogExerciseUUID))
+            }
+        }
+        let recent = bucket(for: facts.recent)
+        let baselineWeeks = facts.baseline.map { bucket(for: $0.facts) }
         let baselineWeekCount = baselineWeeks.count
-        let currentWorkoutCount = buckets.current.sessionIDs.count
-        let currentVolume = buckets.current.totalVolume
+        let currentWorkoutCount = recent.sessionIDs.count
+        let baselinePeriod = facts.baseline.last.flatMap { oldest in
+            facts.baseline.first.map { DateInterval(start: oldest.period.start, end: $0.period.end) }
+        }
 
-        let fallbackSummary = fallbackSummary(
-            baselineWeekCount: baselineWeekCount
-        )
-        let shouldFallback = !fallbackSummary.isEmpty
-        let baselineAverageVolume = baselineWeeks.isEmpty ? 0 : baselineWeeks.map(\.totalVolume).reduce(0, +) / Double(baselineWeeks.count)
-        let baselineAverageWorkouts = baselineWeeks.isEmpty ? 0 : baselineWeeks.map { Double($0.sessionIDs.count) }.reduce(0, +) / Double(baselineWeeks.count)
-        let totalVolumeDelta = shouldFallback ? 0 : percentageChange(current: currentVolume, baseline: baselineAverageVolume)
-        let consistencyDelta = shouldFallback ? 0 : consistencyChange(currentWorkoutCount: currentWorkoutCount, baselineAverageWorkouts: baselineAverageWorkouts)
+        let fallbackSummary = fallbackSummary(workoutCount: currentWorkoutCount, baselineWeekCount: baselineWeekCount)
+        let canCompare = fallbackSummary.isEmpty
+        let baselineAverageWorkouts = canCompare
+            ? Double(baselineWeeks.reduce(0) { $0 + $1.sessionIDs.count }) / Double(baselineWeekCount)
+            : nil
+        let baselineAverageVolume = canCompare
+            ? baselineWeeks.map(\.totalVolume).reduce(0, +) / Double(baselineWeekCount)
+            : 0
+        let totalVolumeDelta = recent.totalVolume > 0 && baselineAverageVolume > 0
+            ? percentageChange(current: recent.totalVolume, baseline: baselineAverageVolume)
+            : nil
 
-        let signals = shouldFallback
-            ? []
-            : buildSignals(
-                current: buckets.current,
-                baselineWeeks: baselineWeeks
-            )
+        let signals = canCompare ? buildSignals(current: recent, baselineWeeks: baselineWeeks) : []
         let topRisingSignals = Array(signals.filter { $0.deltaPercentage > 0 }.prefix(Self.maxSignalCount))
         let topWatchSignals = Array(
             signals
@@ -70,22 +77,25 @@ nonisolated final class WeeklyCoachInsightService {
                 }
                 .prefix(Self.maxSignalCount)
         )
-        let followUpKinds = followUpKinds(
-            fallbackSummary: fallbackSummary,
-            totalVolumeDelta: totalVolumeDelta,
-            consistencyDelta: consistencyDelta,
-            topRisingSignals: topRisingSignals,
-            topWatchSignals: topWatchSignals
-        )
+        var followUpKinds: [CoachFollowUpKind] = canCompare ? [.whatChanged] : []
+        if (totalVolumeDelta ?? 0) > 0 || !topRisingSignals.isEmpty {
+            followUpKinds.insert(.whatImproved, at: 0)
+        }
+        if (totalVolumeDelta ?? 0) < 0 || !topWatchSignals.isEmpty {
+            followUpKinds.append(.whyFlat)
+        }
 
         let snapshot = WeeklyCoachInsightSnapshot(
-            weekStart: currentWeekStart,
+            period: period,
+            calendar: calendar,
+            baselinePeriod: baselinePeriod,
             revisionKey: revisionKey(
-                weekStart: currentWeekStart,
+                period: period,
+                baselinePeriod: baselinePeriod,
                 baselineWeekCount: baselineWeekCount,
                 completedWorkoutCount: currentWorkoutCount,
                 totalVolumeDelta: totalVolumeDelta,
-                consistencyDelta: consistencyDelta,
+                baselineAverageWorkoutCount: baselineAverageWorkouts,
                 topRisingSignals: topRisingSignals,
                 topWatchSignals: topWatchSignals,
                 fallbackSummary: fallbackSummary,
@@ -94,7 +104,7 @@ nonisolated final class WeeklyCoachInsightService {
             baselineWeekCount: baselineWeekCount,
             completedWorkoutCount: currentWorkoutCount,
             totalVolumeDelta: totalVolumeDelta,
-            consistencyDelta: consistencyDelta,
+            baselineAverageWorkoutCount: baselineAverageWorkouts,
             topRisingSignals: topRisingSignals,
             topWatchSignals: topWatchSignals,
             fallbackSummary: fallbackSummary,
@@ -110,16 +120,18 @@ nonisolated final class WeeklyCoachInsightService {
         return snapshot
     }
 
-    /// Jump across empty weeks using a one-row date query, then hydrate only the
-    /// current week and the six most recent populated baseline weeks.
-    func projectedFacts(currentWeekStart: Date, currentWeekEnd: Date) throws -> [CompletedSetFact] {
+    /// Step back in seven-day periods aligned with the recap, skipping periods without logged sets.
+    func projectedFacts(for period: DateInterval) throws -> (
+        recent: [CompletedSetFact], baseline: [(period: DateInterval, facts: [CompletedSetFact])]
+    ) {
         func facts(start: Date, end: Date) throws -> [CompletedSetFact] {
             try modelContext.fetch(FetchDescriptor<CompletedSetFact>(predicate: #Predicate {
                 !$0.isWarmup && !$0.isArchived && $0.completedAt >= start && $0.completedAt < end
             }))
         }
-        var result = try facts(start: currentWeekStart, end: currentWeekEnd)
-        var before = currentWeekStart
+        let recent = try facts(start: period.start, end: period.end)
+        var baseline: [(period: DateInterval, facts: [CompletedSetFact])] = []
+        var before = period.start
         for _ in 0..<Self.baselineWindowCount {
             try Task.checkCancellation()
             let cutoff = before
@@ -129,78 +141,51 @@ nonisolated final class WeeklyCoachInsightService {
             latest.fetchLimit = 1
             latest.propertiesToFetch = [\.completedAt]
             guard let date = try modelContext.fetch(latest).first?.completedAt else { break }
-            let start = weekStart(for: date)
-            let end = calendar.date(byAdding: .day, value: 7, to: start) ?? before
-            result.append(contentsOf: try facts(start: start, end: end))
+            let daysBack = localDayIndex(for: cutoff) - localDayIndex(for: date)
+            guard daysBack > 0 else { break }
+            let skippedDays = ((daysBack - 1) / Self.daysPerPeriod) * Self.daysPerPeriod
+            guard let end = startOfDay(addingDays: -skippedDays, to: cutoff),
+                  let start = startOfDay(addingDays: -Self.daysPerPeriod, to: end) else { break }
+            baseline.append((DateInterval(start: start, end: end), try facts(start: start, end: end)))
             before = start
         }
-        return result
+        return (recent, baseline)
     }
 
-    private func weeklyBuckets(
-        from facts: [CompletedSetFact],
-        currentWeekStart: Date,
-        currentWeekEnd: Date
-    ) throws -> (current: WeeklyCoachWeekBucket, baselineBuckets: [Date: WeeklyCoachWeekBucket]) {
-        var current = WeeklyCoachWeekBucket()
-        var baselineBuckets: [Date: WeeklyCoachWeekBucket] = [:]
-        let assistanceIDs = try ExerciseLoadContextRepository.assistanceIDs(for: Set(facts.map(\.catalogExerciseUUID)), in: modelContext)
-        let weightedIDs = Set(facts.filter { ($0.volumeKg ?? 0) > 0 }.map(\.catalogExerciseUUID))
-
-        for fact in facts where !fact.isWarmup {
-            if fact.completedAt >= currentWeekStart && fact.completedAt < currentWeekEnd {
-                current.ingest(fact, usesAssistance: assistanceIDs.contains(fact.catalogExerciseUUID), tracksVolume: weightedIDs.contains(fact.catalogExerciseUUID))
-                continue
-            }
-
-            guard fact.completedAt < currentWeekStart else { continue }
-            let factWeekStart = weekStart(for: fact.completedAt)
-            var bucket = baselineBuckets[factWeekStart] ?? WeeklyCoachWeekBucket()
-            bucket.ingest(fact, usesAssistance: assistanceIDs.contains(fact.catalogExerciseUUID), tracksVolume: weightedIDs.contains(fact.catalogExerciseUUID))
-            baselineBuckets[factWeekStart] = bucket
-        }
-
-        return (current, baselineBuckets)
+    private func startOfDay(addingDays days: Int, to date: Date) -> Date? {
+        calendar.date(byAdding: .day, value: days, to: date).map(calendar.startOfDay(for:))
     }
 
-    private func recentBaselineWeeks(from baselineBuckets: [Date: WeeklyCoachWeekBucket]) -> [WeeklyCoachWeekBucket] {
-        baselineBuckets
-            .sorted { lhs, rhs in
-                if lhs.key != rhs.key {
-                    return lhs.key > rhs.key
-                }
-                return lhs.value.sessionIDs.count > rhs.value.sessionIDs.count
-            }
-            .prefix(Self.baselineWindowCount)
-            .map(\.value)
+    private func localDayIndex(for date: Date) -> Int {
+        // Map the local date onto a fixed timeline so skipped or repeated
+        // hours do not affect the distance between date labels.
+        let offset = Double(calendar.timeZone.secondsFromGMT(for: date))
+        let localTime = date.timeIntervalSince1970 + offset
+        return Int((localTime / 86_400).rounded(.down))
     }
 
     private func buildSignals(
         current: WeeklyCoachWeekBucket,
         baselineWeeks: [WeeklyCoachWeekBucket]
     ) -> [WeeklyCoachSignal] {
-        let exerciseUUIDs = Set(current.effortByExercise.keys).union(
-            baselineWeeks.flatMap { $0.effortByExercise.keys }
-        )
-
         var signals: [WeeklyCoachSignal] = []
-        signals.reserveCapacity(exerciseUUIDs.count)
+        signals.reserveCapacity(current.workByExercise.count)
 
-        for catalogExerciseUUID in exerciseUUIDs.sorted() {
-            let currentEffort = current.effortByExercise[catalogExerciseUUID, default: 0]
-            let baselineEffort = baselineWeeks
-                .map { $0.effortByExercise[catalogExerciseUUID, default: 0] }
-                .reduce(0, +) / Double(Self.baselineWindowCount)
+        for (catalogExerciseUUID, recentWork) in current.workByExercise {
+            let priorWork = baselineWeeks.compactMap { $0.workByExercise[catalogExerciseUUID] }
+            let priorWorkoutCount = priorWork.reduce(0) { $0 + $1.sessionIDs.count }
+            guard priorWorkoutCount > 0 else { continue }
+            let currentEffort = recentWork.total / Double(recentWork.sessionIDs.count)
+            let baselineEffort = priorWork.reduce(0) { $0 + $1.total } / Double(priorWorkoutCount)
 
             let deltaPercentage = percentageChange(current: currentEffort, baseline: baselineEffort)
             guard deltaPercentage != 0 else { continue }
 
-            let exerciseName = current.exerciseName(for: catalogExerciseUUID)
-                ?? latestExerciseName(for: catalogExerciseUUID, in: baselineWeeks)
-                ?? "Exercise"
-
-            let direction = deltaPercentage > 0 ? "up" : "down"
-            let summary = "\(exerciseName) is \(direction) \(WGJFormatters.oneDecimalString(abs(deltaPercentage)))% vs the six-week baseline."
+            let exerciseName = recentWork.name
+            let amount = (abs(deltaPercentage) / 100).formatted(.percent.precision(.fractionLength(0...1)))
+            let summary = deltaPercentage > 0
+                ? "You logged \(amount) more work per session for \(exerciseName)."
+                : "You logged \(amount) less work per session for \(exerciseName)."
 
             signals.append(
                 WeeklyCoachSignal(
@@ -224,78 +209,35 @@ nonisolated final class WeeklyCoachInsightService {
         }
     }
 
-    private func latestExerciseName(for catalogExerciseUUID: String, in buckets: [WeeklyCoachWeekBucket]) -> String? {
-        var latest: (date: Date, name: String)?
-
-        for bucket in buckets {
-            guard let name = bucket.exerciseName(for: catalogExerciseUUID),
-                  let completedAt = bucket.exerciseCompletionDate(for: catalogExerciseUUID)
-            else { continue }
-
-            if let currentLatest = latest {
-                if completedAt > currentLatest.date {
-                    latest = (completedAt, name)
-                }
-            } else {
-                latest = (completedAt, name)
-            }
+    private func fallbackSummary(workoutCount: Int, baselineWeekCount: Int) -> String {
+        guard workoutCount > 0 else {
+            return "No strength workouts were logged in the last 7 days."
         }
-
-        return latest?.name
-    }
-
-    private func fallbackSummary(
-        baselineWeekCount: Int
-    ) -> String {
         guard baselineWeekCount == Self.baselineWindowCount else {
-            return "Not enough recent training history to build a stable weekly baseline."
+            return "Coach compares your training once you have six earlier seven-day periods with logged workouts."
         }
         return ""
     }
 
-    private func followUpKinds(
-        fallbackSummary: String,
-        totalVolumeDelta: Double,
-        consistencyDelta: Int,
-        topRisingSignals: [WeeklyCoachSignal],
-        topWatchSignals: [WeeklyCoachSignal]
-    ) -> [CoachFollowUpKind] {
-        guard fallbackSummary.isEmpty else {
-            return [.whatChanged]
-        }
-
-        var kinds: [CoachFollowUpKind] = [.whatChanged]
-
-        if totalVolumeDelta > 0 || !topRisingSignals.isEmpty {
-            kinds.insert(.whatImproved, at: 0)
-        }
-
-        if totalVolumeDelta < 0 || consistencyDelta < 0 || !topWatchSignals.isEmpty {
-            if !kinds.contains(.whyFlat) {
-                kinds.append(.whyFlat)
-            }
-        }
-
-        return kinds
-    }
-
     private func revisionKey(
-        weekStart: Date,
+        period: DateInterval,
+        baselinePeriod: DateInterval?,
         baselineWeekCount: Int,
         completedWorkoutCount: Int,
-        totalVolumeDelta: Double,
-        consistencyDelta: Int,
+        totalVolumeDelta: Double?,
+        baselineAverageWorkoutCount: Double?,
         topRisingSignals: [WeeklyCoachSignal],
         topWatchSignals: [WeeklyCoachSignal],
         fallbackSummary: String,
         followUpKinds: [CoachFollowUpKind]
     ) -> String {
         let payload = WeeklyCoachInsightRevisionPayload(
-            weekStartReferenceDate: weekStart.timeIntervalSinceReferenceDate,
+            period: period,
+            baselinePeriod: baselinePeriod,
             baselineWeekCount: baselineWeekCount,
             completedWorkoutCount: completedWorkoutCount,
             totalVolumeDelta: totalVolumeDelta,
-            consistencyDelta: consistencyDelta,
+            baselineAverageWorkoutCount: baselineAverageWorkoutCount,
             risingSignals: topRisingSignals.map { WeeklyCoachInsightRevisionSignalPayload(signal: $0) },
             watchSignals: topWatchSignals.map { WeeklyCoachInsightRevisionSignalPayload(signal: $0) },
             fallbackSummary: fallbackSummary,
@@ -316,33 +258,17 @@ nonisolated final class WeeklyCoachInsightService {
     }
 
     private func percentageChange(current: Double, baseline: Double) -> Double {
-        guard baseline > 0 else {
-            return current > 0 ? 100 : 0
-        }
-
-        return roundedPercentage(((current - baseline) / baseline) * 100)
-    }
-
-    private func consistencyChange(currentWorkoutCount: Int, baselineAverageWorkouts: Double) -> Int {
-        Int((Double(currentWorkoutCount) - baselineAverageWorkouts).rounded())
-    }
-
-    private func roundedPercentage(_ value: Double) -> Double {
-        (value * 10).rounded() / 10
-    }
-
-    private func weekStart(for date: Date) -> Date {
-        let components = calendar.dateComponents([.yearForWeekOfYear, .weekOfYear], from: date)
-        return calendar.date(from: components) ?? date
+        (((current - baseline) / baseline) * 1_000).rounded() / 10
     }
 }
 
 nonisolated struct WeeklyCoachInsightRevisionPayload: Codable, Equatable, Sendable {
-    let weekStartReferenceDate: Double
+    let period: DateInterval
+    let baselinePeriod: DateInterval?
     let baselineWeekCount: Int
     let completedWorkoutCount: Int
-    let totalVolumeDelta: Double
-    let consistencyDelta: Int
+    let totalVolumeDelta: Double?
+    let baselineAverageWorkoutCount: Double?
     let risingSignals: [WeeklyCoachInsightRevisionSignalPayload]
     let watchSignals: [WeeklyCoachInsightRevisionSignalPayload]
     let fallbackSummary: String
@@ -366,11 +292,16 @@ nonisolated struct WeeklyCoachInsightRevisionSignalPayload: Codable, Equatable, 
 }
 
 private nonisolated struct WeeklyCoachWeekBucket: Equatable, Sendable {
+    struct ExerciseWork: Equatable, Sendable {
+        var total: Double = 0
+        var sessionIDs: Set<UUID> = []
+        var name: String
+        var nameDate: Date
+    }
+
     var sessionIDs: Set<UUID> = []
     var totalVolume: Double = 0
-    var effortByExercise: [String: Double] = [:]
-    var exerciseNamesByUUID: [String: String] = [:]
-    var exerciseDatesByUUID: [String: Date] = [:]
+    var workByExercise: [String: ExerciseWork] = [:]
 
     mutating func ingest(_ fact: CompletedSetFact, usesAssistance: Bool, tracksVolume: Bool) {
         sessionIDs.insert(fact.sessionID)
@@ -381,27 +312,16 @@ private nonisolated struct WeeklyCoachWeekBucket: Equatable, Sendable {
         }
 
         let effort = tracksVolume ? (fact.volumeKg ?? 0) : effort(for: fact)
-        if effort > 0 {
-            effortByExercise[fact.catalogExerciseUUID, default: 0] += effort
+        guard effort > 0 else { return }
+        var work = workByExercise[fact.catalogExerciseUUID]
+            ?? ExerciseWork(name: fact.exerciseNameSnapshot, nameDate: fact.completedAt)
+        work.total += effort
+        work.sessionIDs.insert(fact.sessionID)
+        if fact.completedAt >= work.nameDate {
+            work.nameDate = fact.completedAt
+            work.name = fact.exerciseNameSnapshot
         }
-
-        if let existingDate = exerciseDatesByUUID[fact.catalogExerciseUUID] {
-            if fact.completedAt >= existingDate {
-                exerciseDatesByUUID[fact.catalogExerciseUUID] = fact.completedAt
-                exerciseNamesByUUID[fact.catalogExerciseUUID] = fact.exerciseNameSnapshot
-            }
-        } else {
-            exerciseDatesByUUID[fact.catalogExerciseUUID] = fact.completedAt
-            exerciseNamesByUUID[fact.catalogExerciseUUID] = fact.exerciseNameSnapshot
-        }
-    }
-
-    func exerciseName(for catalogExerciseUUID: String) -> String? {
-        exerciseNamesByUUID[catalogExerciseUUID]
-    }
-
-    func exerciseCompletionDate(for catalogExerciseUUID: String) -> Date? {
-        exerciseDatesByUUID[catalogExerciseUUID]
+        workByExercise[fact.catalogExerciseUUID] = work
     }
 
     private func effort(for fact: CompletedSetFact) -> Double {

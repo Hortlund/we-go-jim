@@ -613,7 +613,9 @@ final class ExerciseDetailProgressServiceTests: XCTestCase {
         }
         try context.saveWithRecoveryProtection()
         _ = try WorkoutSessionRepository(modelContext: context).backfillCompletedSessionSummariesIfNeeded()
-        let result = try WeeklyCoachInsightService(modelContext: context, calendar: Calendar(identifier: .iso8601))
+        var calendar = Calendar(identifier: .iso8601)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Stockholm"))
+        let result = try WeeklyCoachInsightService(modelContext: context, calendar: calendar)
             .weeklyInsightSnapshot(asOf: Date(timeIntervalSince1970: 45 * 86_400 + 100))
         XCTAssertEqual(result.baselineWeekCount, 6)
         XCTAssertEqual(result.totalVolumeDelta, 0)

@@ -202,6 +202,14 @@ struct ProfileView: View {
                 scheduleCoachBriefLoad(enabledWidgets: dashboardContent.enabledWidgets)
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            guard isTabActive, shouldRenderDashboardContent else { return }
+            scheduleCoachBriefLoad(enabledWidgets: dashboardContent.enabledWidgets)
+        }
+        .onChange(of: dashboardContent.coachBrief?.snapshot.revisionKey) {
+            cancelCoachFollowUpLoads()
+            coachFollowUpSummaries = [:]
+        }
         .onDisappear {
             cancelDashboardRender(isTabExit: true)
             cancelTrendSeriesLoad()
@@ -232,6 +240,9 @@ struct ProfileView: View {
                     presentation: coachBrief,
                     followUpSummaries: coachFollowUpSummaries,
                     loadingKinds: loadingCoachFollowUps,
+                    refreshRecap: { snapshot in
+                        try await controller.refreshCoachRecap(for: snapshot, backgroundStore: profileBackgroundStore)
+                    },
                     runFollowUp: loadCoachFollowUp
                 )
                 .wgjSheetSurface()
@@ -560,7 +571,7 @@ struct ProfileView: View {
                 }
             } else if coachBriefLoadState == .loading {
                 VStack(alignment: .leading, spacing: 10) {
-                    WGJSectionHeader("Coach Brief", subtitle: "Preparing your weekly training recap")
+                    WGJSectionHeader("Coach Brief", subtitle: "Last 7 days")
 
                     HStack(spacing: 10) {
                         ProgressView()
@@ -574,9 +585,9 @@ struct ProfileView: View {
                 .wgjCardContainer()
             } else {
                 VStack(alignment: .leading, spacing: 10) {
-                    WGJSectionHeader("Coach Brief", subtitle: "Weekly recap unavailable right now")
+                    WGJSectionHeader("Coach Brief", subtitle: "Recap unavailable")
 
-                    Text("Your dashboard stats are still local and up to date. Pull to refresh or finish another workout to try again.")
+                    Text("Pull to refresh and try again.")
                         .font(.subheadline)
                         .foregroundStyle(WGJTheme.textSecondary)
                 }
@@ -1129,6 +1140,9 @@ struct ProfileView: View {
     private func handleInitialActivation() async {
         await joinStartupProfileWarmupIfNeeded()
         await hydrateProfileIfNeeded(force: false)
+        if coachBriefLoadTask == nil, let brief = dashboardContent.coachBrief, brief.snapshot.period.end <= .now {
+            scheduleCoachBriefLoad(enabledWidgets: dashboardContent.enabledWidgets)
+        }
     }
 
     @MainActor
@@ -1324,26 +1338,12 @@ struct ProfileView: View {
                     enabledWidgets: enabledWidgets,
                     backgroundStore: backgroundStore
                 )
-                guard !Task.isCancelled else { return }
+                try Task.checkCancellation()
                 await MainActor.run {
                     guard coachBriefLoadToken == token else { return }
                     dashboardContent.coachBrief = coachBrief
                     coachBriefLoadState = coachBrief == nil ? .failed : .idle
                     persistWarmProfileSnapshotIfNeeded()
-                }
-                if let coachBrief {
-                    let refreshed = try await controller.refreshCoachBriefPresentation(
-                        coachBrief, backgroundStore: backgroundStore
-                    )
-                    try Task.checkCancellation()
-                    await MainActor.run {
-                        guard coachBriefLoadToken == token else { return }
-                        dashboardContent.coachBrief = refreshed
-                        persistWarmProfileSnapshotIfNeeded()
-                    }
-                }
-                await MainActor.run {
-                    guard coachBriefLoadToken == token else { return }
                     coachBriefLoadTask = nil
                     coachBriefLoadToken = nil
                 }

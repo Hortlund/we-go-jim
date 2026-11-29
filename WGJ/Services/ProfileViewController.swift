@@ -122,19 +122,17 @@ final class ProfileViewController {
                 try WeeklyCoachInsightService(modelContext: backgroundContext).weeklyInsightSnapshot()
             }
         }
-        let service = await backgroundStore.narrativeService()
-        let recap = try await service.recapForDisplay(for: snapshot)
-        return ProfileCoachPresentation(snapshot: snapshot, recap: recap)
+        return ProfileCoachPresentation(
+            snapshot: snapshot, measuredRecap: AppleCoachNarrativeService.measuredRecap(for: snapshot)
+        )
     }
 
-    func refreshCoachBriefPresentation(
-        _ presentation: ProfileCoachPresentation,
+    func refreshCoachRecap(
+        for snapshot: WeeklyCoachInsightSnapshot,
         backgroundStore: AppBackgroundStore
-    ) async throws -> ProfileCoachPresentation {
-        try Task.checkCancellation()
+    ) async throws -> CoachNarrativeSummary {
         let service = await backgroundStore.narrativeService()
-        let recap = try await service.refreshRecapIfNeeded(for: presentation.snapshot)
-        return ProfileCoachPresentation(snapshot: presentation.snapshot, recap: recap)
+        return try await service.refreshRecapIfNeeded(for: snapshot)
     }
 
     func loadCoachFollowUpSummary(
